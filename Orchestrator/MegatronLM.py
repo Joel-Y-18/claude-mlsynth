@@ -167,10 +167,11 @@ class MegatronLM(Orchestrator):
                             nodes[npu_id].append(bck_snd_node)
 
                     # Enforce 1F1B Schedule:
-                    # Start(Forward MB_b) depends on Finish(Compute Backward MB_{b - pp_size})
-                    offset = self.pp_size
-                    for b in range(offset, self.num_microbatches):
-                        prev_mb = b - offset
+                    # Start(Forward MB_b) depends on Finish(Compute Backward MB_{b - offset})
+                    # Formula: offset = (pp_size - 1 - pp_stage) * 2 + 1
+                    smart_offset = (self.pp_size - 1 - pp_stage) * 2 + 1
+                    for b in range(smart_offset, self.num_microbatches):
+                        prev_mb = b - smart_offset
                         if b in fwd_start_nodes and prev_mb in bwd_trigger_nodes:
                             add_dependencies(fwd_start_nodes[b], [bwd_trigger_nodes[prev_mb]])
 
