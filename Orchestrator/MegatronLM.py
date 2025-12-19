@@ -83,30 +83,49 @@ class MegatronLM(Orchestrator):
                     tp_group = npu_id // self.tp_size
                     nodes[npu_id].append(GlobalMetadata(version="0.0.4"))
                     # print(f"NPU {npu_id} - dp group: {dp_group}, pp stage: {pp_stage}, tp shard: {tp_shard}")
+                    
+                    # Trackers for 1F1B dependency enforcement
+                    fwd_start_nodes = {}
+                    bwd_trigger_nodes = {}
+
                     # -------------
                     # Forward pass
                     # -------------
                     prev_rcv = None
                     prev_comp = None
+                    # Store the last forward computation for each microbatch
+                    # so backward pass can depend on the correct forward microbatch
+                    fwd_last_comp_per_microbatch = {}
                     for b in range(self.num_microbatches):
                         rcv_node = None
+                        fwd_start_node = None # Track start of this MB
+
                         if pp_stage != 0 and self.pp_size > 1:
                             #print(f"RCV ({npu_id - tp_size} -> {npu_id})")
                             rcv_node = receive(npu_id - self.tp_size, npu_id, pp_comm_size, parents=[prev_rcv], name=f"COMM_RECV_NODE_FWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
                             nodes[npu_id].append(rcv_node)
                             prev_rcv = rcv_node
+                            fwd_start_node = rcv_node # Recv is start
                         
                         for layer in range(layers_per_pipeline_stage):
                             current_layer = pp_stage * layers_per_pipeline_stage + layer
                             cmp_nodes = self.model.fwd(name=f"COMP_NODE_FWD_b{b}", npu_id=npu_id, layer=current_layer, num_batches=B/self.num_microbatches, pg_name=f"tp_{tp_group}")
                             if layer == 0:
                                 add_dependencies(cmp_nodes[0], [rcv_node, prev_comp])
+                                if fwd_start_node is None:
+                                    fwd_start_node = cmp_nodes[0] # First compute is start if no Recv
                             else:
                                 add_dependencies(cmp_nodes[0], [prev_comp])
                             for node in cmp_nodes:
                                 nodes[npu_id].append(node)
                             prev_comp = cmp_nodes[-1]
                         
+                        # Store last forward computation for this microbatch
+                        fwd_last_comp_per_microbatch[b] = prev_comp
+                        
+                        if fwd_start_node:
+                            fwd_start_nodes[b] = fwd_start_node
+
                         if pp_stage != self.pp_size - 1 and self.pp_size > 1:
                             #print(f"SND ({npu_id} -> {npu_id + tp_size})")
                             snd_node = send(npu_id, npu_id + self.tp_size, pp_comm_size, parents=[prev_comp], name=f"COMM_SEND_NODE_FWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
@@ -115,6 +134,7 @@ class MegatronLM(Orchestrator):
                     # Backward pass
                     # -------------
                     #print("Backward pass")
+                    prev_bck_comp = None  # Track previous backward computation separately
                     for b in range(self.num_microbatches):
                         bck_rcv_node = None
                         if pp_stage != self.pp_size - 1 and self.pp_size > 1:
@@ -127,22 +147,37 @@ class MegatronLM(Orchestrator):
                             current_layer = pp_stage * layers_per_pipeline_stage + layer
                             bck_cmp_nodes = self.model.bckwd(name=f"COMP_NODE_BCKWD_b{b}", npu_id=npu_id, layer=current_layer, num_batches=B/self.num_microbatches, pg_name=f"tp_{tp_group}")
                             if layer == 0:
-                                add_dependencies(bck_cmp_nodes[0], [bck_rcv_node, prev_comp])
+                                # Backward microbatch b depends on:
+                                # 1. The receive node (if applicable)
+                                # 2. The forward computation of the SAME microbatch b
+                                # 3. The previous backward computation (for ordering)
+                                add_dependencies(bck_cmp_nodes[0], [bck_rcv_node, fwd_last_comp_per_microbatch[b], prev_bck_comp])
                             else:
-                                add_dependencies(bck_cmp_nodes[0], [prev_comp])
+                                add_dependencies(bck_cmp_nodes[0], [prev_bck_comp])
                             for node in bck_cmp_nodes:
                                 nodes[npu_id].append(node)
-                            prev_comp = bck_cmp_nodes[-1]
+                            prev_bck_comp = bck_cmp_nodes[-1]
                         
+                        # Capture the trigger node (last compute/TP) for this backward MB
+                        bwd_trigger_nodes[b] = prev_bck_comp
                         
                         if pp_stage != 0 and self.pp_size > 1:
                             #print(f"SND ({npu_id} -> {npu_id - tp_size})")
-                            bck_snd_node = send(npu_id, npu_id - self.tp_size, pp_comm_size, parents=[prev_comp], name=f"COMM_SEND_NODE_BCKWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
+                            bck_snd_node = send(npu_id, npu_id - self.tp_size, pp_comm_size, parents=[prev_bck_comp], name=f"COMM_SEND_NODE_BCKWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
                             nodes[npu_id].append(bck_snd_node)
+
+                    # Enforce 1F1B Schedule:
+                    # Start(Forward MB_b) depends on Finish(Compute Backward MB_{b - pp_size})
+                    offset = self.pp_size
+                    for b in range(offset, self.num_microbatches):
+                        prev_mb = b - offset
+                        if b in fwd_start_nodes and prev_mb in bwd_trigger_nodes:
+                            add_dependencies(fwd_start_nodes[b], [bwd_trigger_nodes[prev_mb]])
 
                     if self.dp_size > 1:
                         pp_name = "" if self.pp_size <= 1 else f"pp_{pp_stage}"
                         tp_name = "" if self.tp_size <= 1 else f"_tp_{tp_shard}"
-                        dp_comm_node = allreduce(dp_comm_size, parents=[prev_comp], pg_name=f"{pp_name}{tp_name}", name=f"COMM_COLL_NODE_DP_All-Reduce_dp{dp_group}pp{pp_stage}tp{tp_shard}")
+                        dp_comm_node = allreduce(dp_comm_size, parents=[prev_bck_comp], pg_name=f"{pp_name}{tp_name}", name=f"COMM_COLL_NODE_DP_All-Reduce_dp{dp_group}pp{pp_stage}tp{tp_shard}")
                         nodes[npu_id].append(dp_comm_node)
         return nodes
+
