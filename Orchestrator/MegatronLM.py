@@ -191,7 +191,14 @@ class MegatronLM(Orchestrator):
                     for b, rcv_node in bwd_rcv_nodes.items():
                         # Recv Bwd[b] depends on Fwd[b + offset - 1]
                         target_fwd = b + offset - 1
-                        add_dependencies(rcv_node, [fwd_last_comp_per_microbatch.get(target_fwd)])
+                        if target_fwd < self.num_microbatches:
+                            # Steady state: anchor to forward completion
+                            add_dependencies(rcv_node, [fwd_last_comp_per_microbatch.get(target_fwd)])
+                        else:
+                            # Tail phase: anchor to previous backward completion
+                            # RECV Bwd[b] should wait for Bwd[b-1] to complete
+                            if b > 0:
+                                add_dependencies(rcv_node, [bwd_last_comp_per_microbatch.get(b - 1)])
                     
                     # 3. First TP AllReduce Dependencies
                     # Ensures TP doesn't start while PP is still in flight
