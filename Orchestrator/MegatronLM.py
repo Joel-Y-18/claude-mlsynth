@@ -140,12 +140,15 @@ class MegatronLM(Orchestrator):
                     # Backward pass
                     # -------------
                     prev_bck_comp = None
+                    prev_bck_rcv = None  # Track previous BWD RECV separately from FWD RECVs
                     for b in range(self.num_microbatches):
                         bck_rcv_node = None
                         if pp_stage != self.pp_size - 1 and self.pp_size > 1:
-                            bck_rcv_node = receive(npu_id + self.tp_size, npu_id, pp_comm_size, parents=[prev_rcv], name=f"COMM_RECV_NODE_BCKWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
+                            # BWD RECV depends on previous BWD RECV (not FWD RECV!) to maintain ordering
+                            # The 1F1B anchoring dependencies will control when BWD actually starts
+                            bck_rcv_node = receive(npu_id + self.tp_size, npu_id, pp_comm_size, parents=[prev_bck_rcv], name=f"COMM_RECV_NODE_BCKWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
                             nodes[npu_id].append(bck_rcv_node)
-                            prev_rcv = bck_rcv_node
+                            prev_bck_rcv = bck_rcv_node  # Update BWD RECV chain
                             bwd_rcv_nodes[b] = bck_rcv_node
                         
                         for layer in range(layers_per_pipeline_stage):
