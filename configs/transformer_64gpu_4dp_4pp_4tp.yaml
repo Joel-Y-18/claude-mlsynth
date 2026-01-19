@@ -1,0 +1,15 @@
+model:
+  name: "transformer"
+  num_layers: 32
+  sequence_len: 4096
+  vocab_size: 128000
+  hidden_size: 14336
+  batch_size: 256
+  num_microbatches: 16
+  bytes_per_val: 2
+  scale: 1
+
+parallelism:
+  dp_size: 4
+  pp_size: 4
+  tp_size: 4

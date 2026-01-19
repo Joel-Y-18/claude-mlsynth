@@ -89,11 +89,16 @@ class MegatronLM(Orchestrator):
                     bwd_rcv_nodes = {}
                     fwd_snd_nodes = {}
                     bwd_snd_nodes = {}
-                    fwd_start_nodes = {}
                     fwd_first_tp_nodes = {}
+                    fwd_first_comp_nodes = {}
                     bwd_first_tp_nodes = {}
                     fwd_last_comp_per_microbatch = {}
                     bwd_last_comp_per_microbatch = {}
+
+                    # ---------------------------
+                    # 1F1B Dependency Anchoring
+                    # ---------------------------
+                    offset = (self.pp_size - 1 - pp_stage) * 2 + 1
 
                     # -------------
                     # Forward pass
@@ -102,9 +107,17 @@ class MegatronLM(Orchestrator):
                     prev_comp = None
                     for b in range(self.num_microbatches):
                         rcv_node = None
-                        
+
                         if pp_stage != 0 and self.pp_size > 1:
-                            rcv_node = receive(npu_id - self.tp_size, npu_id, pp_comm_size, parents=[prev_rcv], name=f"COMM_RECV_NODE_FWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
+                            # Prefetch RECV: in prefill, wait for previous FWD's last TP.
+                            # In steady state, anchor to BWD[b - offset - 1].
+                            rcv_parents = [p for p in [prev_rcv] if p is not None]
+                            if b > 0:
+                                if b <= offset:
+                                    prev_fwd_last = fwd_last_comp_per_microbatch.get(b - 1)
+                                    if prev_fwd_last is not None:
+                                        rcv_parents.append(prev_fwd_last)
+                            rcv_node = receive(npu_id - self.tp_size, npu_id, pp_comm_size, parents=rcv_parents if rcv_parents else None, name=f"COMM_RECV_NODE_FWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
                             nodes[npu_id].append(rcv_node)
                             prev_rcv = rcv_node
                             fwd_rcv_nodes[b] = rcv_node
@@ -114,6 +127,7 @@ class MegatronLM(Orchestrator):
                             cmp_nodes = self.model.fwd(name=f"COMP_NODE_FWD_b{b}", npu_id=npu_id, layer=current_layer, num_batches=B/self.num_microbatches, pg_name=f"tp_{tp_group}")
                             if layer == 0:
                                 add_dependencies(cmp_nodes[0], [rcv_node, prev_comp])
+                                fwd_first_comp_nodes[b] = cmp_nodes[0]
                                 # Track first TP AllReduce (cmp_nodes[1] if TP > 1)
                                 if self.tp_size > 1:
                                     fwd_first_tp_nodes[b] = cmp_nodes[1]
@@ -125,15 +139,9 @@ class MegatronLM(Orchestrator):
                         
                         fwd_last_comp_per_microbatch[b] = prev_comp
                         
-                        # Identify start node for 1F1B anchoring (Recv or First Compute)
-                        if rcv_node:
-                            fwd_start_nodes[b] = rcv_node
-                        else:
-                            fwd_start_nodes[b] = cmp_nodes[0]
-
                         if pp_stage != self.pp_size - 1 and self.pp_size > 1:
                             snd_node = send(npu_id, npu_id + self.tp_size, pp_comm_size, parents=[prev_comp], name=f"COMM_SEND_NODE_FWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
-                            nodes[npu_id].append(snd_node)
+                            nodes[npu_id].append(snd_node)                
                             fwd_snd_nodes[b] = snd_node                
 
                     # -------------
@@ -172,23 +180,14 @@ class MegatronLM(Orchestrator):
                             nodes[npu_id].append(bck_snd_node)
                             bwd_snd_nodes[b] = bck_snd_node
 
-                    # ---------------------------
-                    # 1F1B Dependency Anchoring
-                    # ---------------------------
-                    offset = (self.pp_size - 1 - pp_stage) * 2 + 1
-                    
-                    # 1. Forward Start Dependencies (Recv or Comp)
-                    for b, start_node in fwd_start_nodes.items():
-                        if start_node in fwd_rcv_nodes.values():
-                            # RECV: Use prefetch formula (b - offset - 1)
+                    # 1. Forward Receive Prefetch Dependencies
+                    # In steady state, Recv Fwd[b] should wait for Bwd[b-offset-1] completion.
+                    for b, rcv_node in fwd_rcv_nodes.items():
+                        if b > offset:
                             target_b = b - offset - 1
-                            if target_b >= 0:
-                                add_dependencies(start_node, [bwd_last_comp_per_microbatch.get(target_b)])
-                        else:
-                            # Comp: Use strict formula (b - offset) in steady state
-                            if b >= offset:
-                                target_b = b - offset
-                                add_dependencies(start_node, [bwd_last_comp_per_microbatch.get(target_b)])
+                            target_node = bwd_last_comp_per_microbatch.get(target_b)
+                            if target_node is not None:
+                                add_dependencies(rcv_node, [target_node])
 
                     # 2. Backward Receive Dependencies
                     for b, rcv_node in bwd_rcv_nodes.items():
@@ -208,7 +207,6 @@ class MegatronLM(Orchestrator):
                     # In 1F1B steady state: Fwd[b] comes after Bwd[b-offset]
                     # First TP of Fwd[b] depends on:
                     #   - Bwd[b-offset]'s PP Send
-                    #   - Recv Fwd[b+1] (the recv triggered by the same Bwd, using prefetch formula)
                     for b, first_tp in fwd_first_tp_nodes.items():
                         deps = []
                         if b < offset:
@@ -236,6 +234,15 @@ class MegatronLM(Orchestrator):
                         deps = [d for d in deps if d is not None]
                         if deps:
                             add_dependencies(first_tp, deps)
+
+                    # 4. Forward Compute Dependencies
+                    # Ensure Fwd[b] compute waits on Bwd[b-offset] completion.
+                    for b, first_comp in fwd_first_comp_nodes.items():
+                        if b >= offset:
+                            target_b = b - offset
+                            target_node = bwd_last_comp_per_microbatch.get(target_b)
+                            if target_node is not None:
+                                add_dependencies(first_comp, [target_node])
 
                     if self.dp_size > 1:
                         pp_name = "" if self.pp_size <= 1 else f"pp_{pp_stage}"
