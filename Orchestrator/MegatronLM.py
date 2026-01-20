@@ -247,7 +247,15 @@ class MegatronLM(Orchestrator):
                     if self.dp_size > 1:
                         pp_name = "" if self.pp_size <= 1 else f"pp_{pp_stage}"
                         tp_name = "" if self.tp_size <= 1 else f"_tp_{tp_shard}"
-                        dp_comm_node = allreduce(dp_comm_size, parents=[prev_bck_comp], pg_name=f"{pp_name}{tp_name}", name=f"COMM_COLL_NODE_DP_All-Reduce_dp{dp_group}pp{pp_stage}tp{tp_shard}")
+                        last_b = self.num_microbatches - 1
+                        dp_parents = [prev_bck_comp, bwd_snd_nodes.get(last_b)]
+                        dp_parents = [p for p in dp_parents if p is not None]
+                        dp_comm_node = allreduce(
+                            dp_comm_size,
+                            parents=dp_parents,
+                            pg_name=f"{pp_name}{tp_name}",
+                            name=f"COMM_COLL_NODE_DP_All-Reduce_dp{dp_group}pp{pp_stage}tp{tp_shard}",
+                        )
                         nodes[npu_id].append(dp_comm_node)
         return nodes
 
