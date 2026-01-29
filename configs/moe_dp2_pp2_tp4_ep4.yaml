@@ -1,0 +1,56 @@
+model:
+  name: "moe-transformer"
+  num_layers: 24
+  sequence_len: 2048
+  vocab_size: 51200
+  hidden_size: 20480
+  batch_size: 32
+  num_microbatches: 8
+  bytes_per_val: 2
+  scale: 1
+
+  # MoE-specific settings
+  moe:
+    # indices (1-based) of transformer layers to replace with MoE
+    moe_layers: [6, 12, 18]
+    num_experts: 128
+    expert_hidden_size: 32768
+    top_k: 2
+    expert_capacity_factor: 1.25
+    noisy_gating: true
+    balance_loss_coef: 0.01
+
+parallelism:
+  dp_size: 2
+  pp_size: 2
+  tp_size: 4
+  # Expert parallelism: how many expert shards across devices
+  ep: 4
+  expert_shard_strategy: "round_robin"
+
+workload:
+  trace_type: "moe"
+  token_distribution: "uniform"
+  # Probability that a token activates an MoE layer (useful to simulate sparsity)
+  moe_activation_prob: 1.0
+  # Simulate skew in expert selection (0.0 = uniform, >0 adds skew)
+  expert_selection_skew: 0.1
+
+wrapper:
+  type: "compute"
+  seed: 42
+  conditions:
+    - condition:
+      npu_id: 0
+      pass: forward
+      slowdown:
+        type: "constant"
+        value: 0.05
+    - condition:
+      npu_id_range: [1, 2]
+      layer_id_range: [4, 5]
+      slowdown:
+        type: "random"
+        distribution: "normal"
+        mean: 0.1
+        std: 0.05
