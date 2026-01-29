@@ -1,0 +1,24 @@
+# 4D MoE config: DP=4, PP=4, TP=4, EP=4
+# Total GPUs = DP * PP * TP = 4 * 4 * 4 = 64
+# EP uses same GPUs as TP (ep_size == tp_size)
+
+model:
+  name: "moe-transformer"
+  num_layers: 8
+  sequence_len: 512
+  vocab_size: 32000
+  hidden_size: 1024
+  batch_size: 32
+  num_microbatches: 8
+  bytes_per_val: 2
+  scale: 1
+
+parallelism:
+  dp_size: 4
+  pp_size: 4
+  tp_size: 4
+  ep: 4
+
+workload:
+  trace_type: "moe"
+  token_distribution: "uniform"

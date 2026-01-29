@@ -26,6 +26,7 @@ import argparse
 from Wrapper.ComputeWrapper import ComputeWrapper
 from Orchestrator.MegatronLM import MegatronLM
 from Model.Transformer import Transformer
+from Model.TransformerMoe import TransformerMoe
 from chakra.src.third_party.utils.protolib import encodeMessage as encode_message
 import yaml
 
@@ -59,15 +60,47 @@ def main(argv: list[str] | None = None) -> int:
 
     validate_config(cfg)
 
-    model = cfg["model"]
+    model_cfg = cfg["model"]
     par = cfg["parallelism"]
-    name = f"{model['name']}_{par['dp_size']}dp_{par['pp_size']}pp_{par['tp_size']}tp_{model['batch_size']}B_{model['sequence_len']}S_{model['vocab_size']}V_{model['hidden_size']}d_{model['bytes_per_val']}b_{int(model['scale']*100)}scale"
+    
+    # Detect MoE model
+    is_moe = (
+        cfg.get("workload", {}).get("trace_type") == "moe" or
+        "moe" in model_cfg or
+        par.get("ep", 1) > 1
+    )
+    
+    # Include EP in name for MoE models
+    if is_moe:
+        ep_size = par.get("ep", 1)
+        name = f"{model_cfg['name']}_{par['dp_size']}dp_{par['pp_size']}pp_{par['tp_size']}tp_{ep_size}ep_{model_cfg['batch_size']}B_{model_cfg['sequence_len']}S_{model_cfg['vocab_size']}V_{model_cfg['hidden_size']}d_{model_cfg['bytes_per_val']}b_{int(model_cfg['scale']*100)}scale"
+    else:
+        name = f"{model_cfg['name']}_{par['dp_size']}dp_{par['pp_size']}pp_{par['tp_size']}tp_{model_cfg['batch_size']}B_{model_cfg['sequence_len']}S_{model_cfg['vocab_size']}V_{model_cfg['hidden_size']}d_{model_cfg['bytes_per_val']}b_{int(model_cfg['scale']*100)}scale"
+    
     os.makedirs(f"output", exist_ok=True)
     # make name directory
     os.makedirs(f"output/{name}", exist_ok=True)
     os.makedirs(f"output/{name}/et", exist_ok=True)
 
-    model = Transformer(cfg)
+    # Create appropriate model type
+    if is_moe:
+        ep_size = par.get("ep", 1)
+        model = TransformerMoe(
+            num_layers=model_cfg["num_layers"],
+            hidden_size=model_cfg["hidden_size"],
+            sequence_len=model_cfg["sequence_len"],
+            vocab_size=model_cfg["vocab_size"],
+            batch_size=model_cfg["batch_size"],
+            bytes_per_val=model_cfg["bytes_per_val"],
+            ep_size=ep_size,
+            tp_size=par["tp_size"],
+            scale=model_cfg.get("scale", 1),
+            name=model_cfg["name"]
+        )
+        print(f"Creating MoE model with ep_size={ep_size}, tp_size={par['tp_size']}")
+    else:
+        model = Transformer(cfg)
+    
     if "wrapper" in cfg:
         model = ComputeWrapper(model, cfg)
     orchestrator = MegatronLM(model, cfg)
