@@ -226,10 +226,14 @@ class MegatronLM(Orchestrator):
                     
                     # For Bwd: Bwd[b] comes after Fwd[b+offset-1] in the schedule
                     # First TP of Bwd[b] depends on Fwd[b+offset-1]'s PP Send
+                    # AND on the next Fwd's PP Recv (which is prefetched at the same time)
                     for b, first_tp in bwd_first_tp_nodes.items():
                         deps = []
                         fwd_idx = b + offset - 1
                         deps.append(fwd_snd_nodes.get(fwd_idx))
+                        # Also depend on next Fwd's PP Recv (prefetched at same time)
+                        # This ensures uniform PP -> TP/EP transition for reconfiguration
+                        deps.append(fwd_rcv_nodes.get(b + 1))
                         # Filter None values
                         deps = [d for d in deps if d is not None]
                         if deps:
