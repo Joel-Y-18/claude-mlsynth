@@ -85,6 +85,22 @@ def main(argv: list[str] | None = None) -> int:
     # Create appropriate model type
     if is_moe:
         ep_size = par.get("ep", 1)
+        
+        # Parse MoE-specific config
+        moe_cfg = model_cfg.get("moe", {})
+        attn_cfg = model_cfg.get("attention", {})
+        
+        # Extract MoE parameters with defaults
+        num_experts = moe_cfg.get("num_experts", 64)
+        num_experts_per_tok = moe_cfg.get("num_experts_per_tok", moe_cfg.get("top_k", 8))
+        num_shared_experts = moe_cfg.get("num_shared_experts", 0)
+        moe_intermediate_size = moe_cfg.get("moe_intermediate_size", None)
+        capacity_factor = moe_cfg.get("capacity_factor", 1.25)
+        
+        # Extract attention parameters for GQA
+        num_attention_heads = attn_cfg.get("num_attention_heads", None)
+        num_kv_heads = attn_cfg.get("num_kv_heads", None)
+        
         model = TransformerMoe(
             num_layers=model_cfg["num_layers"],
             hidden_size=model_cfg["hidden_size"],
@@ -94,10 +110,28 @@ def main(argv: list[str] | None = None) -> int:
             bytes_per_val=model_cfg["bytes_per_val"],
             ep_size=ep_size,
             tp_size=par["tp_size"],
+            # MoE parameters
+            num_experts=num_experts,
+            num_experts_per_tok=num_experts_per_tok,
+            num_shared_experts=num_shared_experts,
+            moe_intermediate_size=moe_intermediate_size,
+            capacity_factor=capacity_factor,
+            # Attention parameters
+            num_attention_heads=num_attention_heads,
+            num_kv_heads=num_kv_heads,
+            # Common parameters
             scale=model_cfg.get("scale", 1),
             name=model_cfg["name"]
         )
-        print(f"Creating MoE model with ep_size={ep_size}, tp_size={par['tp_size']}")
+        
+        # Print MoE configuration summary
+        print(f"Creating MoE model:")
+        print(f"  - ep_size={ep_size}, tp_size={par['tp_size']}")
+        print(f"  - num_experts={num_experts}, num_experts_per_tok={num_experts_per_tok}")
+        print(f"  - num_shared_experts={num_shared_experts}")
+        print(f"  - moe_intermediate_size={moe_intermediate_size or '4*hidden_size (default)'}")
+        if num_kv_heads:
+            print(f"  - GQA: num_attention_heads={num_attention_heads}, num_kv_heads={num_kv_heads}")
     else:
         model = Transformer(cfg)
     
@@ -110,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
 
     nodes = orchestrator.exec()
     write_nodes(nodes, name, path=f"output/{name}/et/")
+    
+    print(f"\nOutput written to: output/{name}/")
     return 0
 
 
