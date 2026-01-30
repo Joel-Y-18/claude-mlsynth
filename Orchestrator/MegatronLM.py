@@ -92,8 +92,13 @@ class MegatronLM(Orchestrator):
                     fwd_first_tp_nodes = {}
                     fwd_first_comp_nodes = {}
                     bwd_first_tp_nodes = {}
+                    bwd_first_ep_nodes = {}  # Track first EP collective in backward (for MoE)
+                    bwd_last_nonpp_comm_nodes = {}  # Track last non-PP comm in backward (TP or EP)
                     fwd_last_comp_per_microbatch = {}
                     bwd_last_comp_per_microbatch = {}
+                    
+                    # Check if model is MoE (has EP dimension)
+                    is_moe = hasattr(self.model, 'get_ep_size') and self.model.get_ep_size() > 1
 
                     # ---------------------------
                     # 1F1B Dependency Anchoring
@@ -167,6 +172,9 @@ class MegatronLM(Orchestrator):
                                 # Track first TP AllReduce (bck_cmp_nodes[1] if TP > 1)
                                 if self.tp_size > 1:
                                     bwd_first_tp_nodes[b] = bck_cmp_nodes[1]
+                                # Track first EP collective for MoE (bck_cmp_nodes[0] is ep_a2a_grad_combine)
+                                if is_moe:
+                                    bwd_first_ep_nodes[b] = bck_cmp_nodes[0]
                             else:
                                 add_dependencies(bck_cmp_nodes[0], [prev_bck_comp])
                             for node in bck_cmp_nodes:
@@ -174,6 +182,12 @@ class MegatronLM(Orchestrator):
                             prev_bck_comp = bck_cmp_nodes[-1]
                         
                         bwd_last_comp_per_microbatch[b] = prev_bck_comp
+                        # Track last non-PP comm node (could be TP AllReduce or EP All-to-All)
+                        # Search backwards through nodes to find the last comm (allreduce or a2a)
+                        for node in reversed(bck_cmp_nodes):
+                            if 'allreduce' in node.name or 'a2a' in node.name:
+                                bwd_last_nonpp_comm_nodes[b] = node
+                                break
                         
                         if pp_stage != 0 and self.pp_size > 1:
                             bck_snd_node = send(npu_id, npu_id - self.tp_size, pp_comm_size, parents=[prev_bck_comp], name=f"COMM_SEND_NODE_BCKWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
@@ -181,11 +195,13 @@ class MegatronLM(Orchestrator):
                             bwd_snd_nodes[b] = bck_snd_node
 
                     # 1. Forward Receive Prefetch Dependencies
-                    # In steady state, Recv Fwd[b] should wait for Bwd[b-offset-1] completion.
+                    # In steady state, Recv Fwd[b] should wait for Bwd[b-offset-1]'s last non-PP comm (TP or EP).
+                    # This ensures uniform dimension transition: all systems do PP->TP/EP at the same point.
                     for b, rcv_node in fwd_rcv_nodes.items():
                         if b > offset:
                             target_b = b - offset - 1
-                            target_node = bwd_last_comp_per_microbatch.get(target_b)
+                            # Depend on the last non-PP comm (TP AllReduce or EP A2A)
+                            target_node = bwd_last_nonpp_comm_nodes.get(target_b)
                             if target_node is not None:
                                 add_dependencies(rcv_node, [target_node])
 
@@ -226,18 +242,33 @@ class MegatronLM(Orchestrator):
                     
                     # For Bwd: Bwd[b] comes after Fwd[b+offset-1] in the schedule
                     # First TP of Bwd[b] depends on Fwd[b+offset-1]'s PP Send
-                    # AND on the next Fwd's PP Recv (which is prefetched at the same time)
+                    # AND on the prefetched Fwd's PP Recv (FWD_{b+offset} is prefetched when BWD_b starts)
                     for b, first_tp in bwd_first_tp_nodes.items():
                         deps = []
                         fwd_idx = b + offset - 1
                         deps.append(fwd_snd_nodes.get(fwd_idx))
-                        # Also depend on next Fwd's PP Recv (prefetched at same time)
+                        # Also depend on prefetched Fwd's PP Recv (FWD_{b+offset} is prefetched at same time)
                         # This ensures uniform PP -> TP/EP transition for reconfiguration
-                        deps.append(fwd_rcv_nodes.get(b + 1))
+                        deps.append(fwd_rcv_nodes.get(b + offset))
                         # Filter None values
                         deps = [d for d in deps if d is not None]
                         if deps:
                             add_dependencies(first_tp, deps)
+                    
+                    # For MoE Bwd: First EP collective (ep_a2a_grad_combine) also needs to
+                    # depend on the prefetched FWD PP Recv for uniform PP->EP transition
+                    for b, first_ep in bwd_first_ep_nodes.items():
+                        deps = []
+                        fwd_idx = b + offset - 1
+                        deps.append(fwd_snd_nodes.get(fwd_idx))
+                        # Also depend on prefetched Fwd's PP Recv (FWD_{b+offset} is prefetched at same time)
+                        # This ensures uniform PP -> EP transition for reconfiguration
+                        fwd_rcv = fwd_rcv_nodes.get(b + offset)
+                        deps.append(fwd_rcv)
+                        # Filter None values
+                        deps = [d for d in deps if d is not None]
+                        if deps:
+                            add_dependencies(first_ep, deps)
 
                     # 4. Forward Compute Dependencies
                     # Ensure Fwd[b] compute waits on Bwd[b-offset] completion.
