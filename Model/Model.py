@@ -27,11 +27,31 @@ class Model(ABC):
     """
     
     @abstractmethod
-    def fwd(self, name: str, npu_id: int, layer: int, num_batches: int) -> List[ChakraNode]:
-        """Return forward-pass operations for the given layer and microbatch count."""
+    def fwd(self, name: str, npu_id: int, layer: int, num_batches: int, 
+            pg_name: str = None, ep_group: List[int] = None) -> List[ChakraNode]:
+        """Return forward-pass operations for the given layer and microbatch count.
+        
+        Args:
+            name: Name prefix for generated nodes
+            npu_id: GPU ID
+            layer: Layer index
+            num_batches: Number of batches
+            pg_name: Process group name for collective operations
+            ep_group: List of GPU IDs in the EP group (for P2P EP communication)
+        """
         raise NotImplementedError
     
     @abstractmethod
-    def bckwd(self, name: str, npu_id: int, layer: int, num_batches: int) -> List[ChakraNode]:
-        """Return backward-pass operations for the given layer and microbatch count."""
+    def bckwd(self, name: str, npu_id: int, layer: int, num_batches: int,
+              pg_name: str = None, ep_group: List[int] = None) -> List[ChakraNode]:
+        """Return backward-pass operations for the given layer and microbatch count.
+        
+        Args:
+            name: Name prefix for generated nodes
+            npu_id: GPU ID
+            layer: Layer index
+            num_batches: Number of batches
+            pg_name: Process group name for collective operations
+            ep_group: List of GPU IDs in the EP group (for P2P EP communication)
+        """
         raise NotImplementedError

@@ -39,15 +39,15 @@ class ComputeWrapper(Wrapper):
         self.rng = np.random.default_rng(config["wrapper"]["seed"])
 
 
-    def fwd(self, name, npu_id, layer, num_batches, pg_name=None) -> list[ChakraNode]:
-        ops = self.model.fwd(name, npu_id, layer, num_batches, pg_name)
+    def fwd(self, name, npu_id, layer, num_batches, pg_name=None, ep_group=None) -> list[ChakraNode]:
+        ops = self.model.fwd(name, npu_id, layer, num_batches, pg_name, ep_group=ep_group)
         associated_slowdown_config = self.should_slowdown(npu_id, layer)
         if associated_slowdown_config and ("pass" not in associated_slowdown_config or associated_slowdown_config["pass"] == "forward"):
             ops = self.insert_slowdown(ops, associated_slowdown_config["slowdown"])
         return ops
 
-    def bckwd(self, name, npu_id, layer, num_batches, pg_name=None) -> list[ChakraNode]:
-        ops = self.model.bckwd(name, npu_id, layer, num_batches, pg_name)
+    def bckwd(self, name, npu_id, layer, num_batches, pg_name=None, ep_group=None) -> list[ChakraNode]:
+        ops = self.model.bckwd(name, npu_id, layer, num_batches, pg_name, ep_group=ep_group)
         associated_slowdown_config = self.should_slowdown(npu_id, layer)
         if associated_slowdown_config and ("pass" not in associated_slowdown_config or associated_slowdown_config["pass"] == "backward"):
             ops = self.insert_slowdown(ops, associated_slowdown_config["slowdown"])

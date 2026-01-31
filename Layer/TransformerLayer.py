@@ -39,7 +39,8 @@ class TransformerLayer(Layer):
         self.tp_size = tp_size
         self.scale = scale
     
-    def fwd(self, name="node_fwd", pg_name=None, num_batches=1) -> list[ChakraNode]:
+    def fwd(self, name="node_fwd", pg_name=None, num_batches=1, 
+            npu_id: int = None, ep_group: list = None) -> list[ChakraNode]:
         tensor_size = int((12*self.hidden_size*self.hidden_size*self.bytes_per_val + num_batches*self.sequence_len*self.hidden_size*self.bytes_per_val) * self.scale)
 
         # calculate flops for the attention block
@@ -72,7 +73,8 @@ class TransformerLayer(Layer):
         return nodes
 
 
-    def bckwd(self, name="node_bckwd", pg_name=None, num_batches=1) -> list[ChakraNode]:
+    def bckwd(self, name="node_bckwd", pg_name=None, num_batches=1,
+              npu_id: int = None, ep_group: list = None) -> list[ChakraNode]:
         tensor_size = int((12*self.hidden_size*self.hidden_size*self.bytes_per_val + num_batches*self.sequence_len*self.hidden_size*self.bytes_per_val) * self.scale)
 
         # calculate flops for the mlp block

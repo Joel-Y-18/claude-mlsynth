@@ -96,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         num_shared_experts = moe_cfg.get("num_shared_experts", 0)
         moe_intermediate_size = moe_cfg.get("moe_intermediate_size", None)
         capacity_factor = moe_cfg.get("capacity_factor", 1.25)
+        ep_comm_type = moe_cfg.get("ep_comm_type", "alltoall")  # "alltoall" or "p2p"
         
         # Extract attention parameters for GQA
         num_attention_heads = attn_cfg.get("num_attention_heads", None)
@@ -116,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
             num_shared_experts=num_shared_experts,
             moe_intermediate_size=moe_intermediate_size,
             capacity_factor=capacity_factor,
+            ep_comm_type=ep_comm_type,
             # Attention parameters
             num_attention_heads=num_attention_heads,
             num_kv_heads=num_kv_heads,
@@ -126,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
         
         # Print MoE configuration summary
         print(f"Creating MoE model:")
-        print(f"  - ep_size={ep_size}, tp_size={par['tp_size']}")
+        print(f"  - ep_size={ep_size}, tp_size={par['tp_size']}, ep_comm_type={ep_comm_type}")
         print(f"  - num_experts={num_experts}, num_experts_per_tok={num_experts_per_tok}")
         print(f"  - num_shared_experts={num_shared_experts}")
         print(f"  - moe_intermediate_size={moe_intermediate_size or '4*hidden_size (default)'}")
@@ -137,6 +139,11 @@ def main(argv: list[str] | None = None) -> int:
     
     if "wrapper" in cfg:
         model = ComputeWrapper(model, cfg)
+    
+    # Normalize ep -> ep_size for orchestrator compatibility
+    if "ep" in par and "ep_size" not in par:
+        par["ep_size"] = par["ep"]
+    
     orchestrator = MegatronLM(model, cfg)
 
     comm_groups = orchestrator.generate_comm_groups()

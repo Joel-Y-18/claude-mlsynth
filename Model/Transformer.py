@@ -50,10 +50,10 @@ class Transformer(Model):
                 bytes_per_val=self.bytes_per_val,
                 scale=self.scale)) for i in range(self.num_layers)]
     
-    def fwd(self, name, npu_id, layer, num_batches, pg_name=None) -> list[ChakraNode]:
+    def fwd(self, name, npu_id, layer, num_batches, pg_name=None, ep_group=None) -> list[ChakraNode]:
         return self.layers[layer].fwd(name=name, num_batches=num_batches, pg_name=pg_name)
     
-    def bckwd(self, name, npu_id, layer, num_batches, pg_name=None) -> list[ChakraNode]:
+    def bckwd(self, name, npu_id, layer, num_batches, pg_name=None, ep_group=None) -> list[ChakraNode]:
         return self.layers[layer].bckwd(name=name, num_batches=num_batches, pg_name=pg_name)
     
     def get_num_params(self) -> int:

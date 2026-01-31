@@ -47,6 +47,8 @@ class TransformerMoe(Model):
         num_shared_experts: int = 0,
         moe_intermediate_size: int = None,
         capacity_factor: float = 1.25,
+        # EP communication type
+        ep_comm_type: str = "alltoall",  # "alltoall" or "p2p"
         # Attention parameters
         num_attention_heads: int = None,
         num_kv_heads: int = None,
@@ -71,6 +73,7 @@ class TransformerMoe(Model):
         self.num_shared_experts = num_shared_experts
         self.moe_intermediate_size = moe_intermediate_size if moe_intermediate_size is not None else 4 * hidden_size
         self.capacity_factor = capacity_factor
+        self.ep_comm_type = ep_comm_type
         
         # Attention parameters
         self.num_attention_heads = num_attention_heads
@@ -104,6 +107,7 @@ class TransformerMoe(Model):
                     num_shared_experts=num_shared_experts,
                     moe_intermediate_size=self.moe_intermediate_size,
                     capacity_factor=capacity_factor,
+                    ep_comm_type=ep_comm_type,
                     # Attention parameters
                     num_attention_heads=num_attention_heads,
                     num_kv_heads=num_kv_heads,
@@ -113,11 +117,13 @@ class TransformerMoe(Model):
                 )
             )
     
-    def fwd(self, name, npu_id, layer, num_batches, pg_name=None) -> list[ChakraNode]:
-        return self.layers[layer].fwd(name=name, num_batches=num_batches, pg_name=pg_name)
+    def fwd(self, name, npu_id, layer, num_batches, pg_name=None, ep_group=None) -> list[ChakraNode]:
+        return self.layers[layer].fwd(name=name, num_batches=num_batches, pg_name=pg_name,
+                                       npu_id=npu_id, ep_group=ep_group, layer=layer)
     
-    def bckwd(self, name, npu_id, layer, num_batches, pg_name=None) -> list[ChakraNode]:
-        return self.layers[layer].bckwd(name=name, num_batches=num_batches, pg_name=pg_name)
+    def bckwd(self, name, npu_id, layer, num_batches, pg_name=None, ep_group=None) -> list[ChakraNode]:
+        return self.layers[layer].bckwd(name=name, num_batches=num_batches, pg_name=pg_name,
+                                         npu_id=npu_id, ep_group=ep_group, layer=layer)
 
     # Getter methods (matching Transformer interface for orchestrator compatibility)
     def get_num_params(self) -> int:

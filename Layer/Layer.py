@@ -28,11 +28,29 @@ class Layer(ABC):
     """
     
     @abstractmethod
-    def fwd(self, name: str, pg_name: str | None = None, num_batches: int = 1) -> List[ChakraNode]:
-        """Execute forward computation for this layer and return nodes."""
+    def fwd(self, name: str, pg_name: str | None = None, num_batches: int = 1, 
+            npu_id: int | None = None, ep_group: List[int] | None = None) -> List[ChakraNode]:
+        """Execute forward computation for this layer and return nodes.
+        
+        Args:
+            name: Name prefix for generated nodes
+            pg_name: Process group name for collective operations
+            num_batches: Number of batches to process
+            npu_id: GPU ID (required for P2P EP communication)
+            ep_group: List of GPU IDs in the EP group (required for P2P EP communication)
+        """
         raise NotImplementedError
     
     @abstractmethod
-    def bckwd(self, name: str, pg_name: str | None = None, num_batches: int = 1) -> List[ChakraNode]:
-        """Execute backward computation for this layer and return nodes."""
+    def bckwd(self, name: str, pg_name: str | None = None, num_batches: int = 1,
+              npu_id: int | None = None, ep_group: List[int] | None = None) -> List[ChakraNode]:
+        """Execute backward computation for this layer and return nodes.
+        
+        Args:
+            name: Name prefix for generated nodes
+            pg_name: Process group name for collective operations
+            num_batches: Number of batches to process
+            npu_id: GPU ID (required for P2P EP communication)
+            ep_group: List of GPU IDs in the EP group (required for P2P EP communication)
+        """
         raise NotImplementedError

@@ -14,10 +14,12 @@
 # limitations under the License.
 
 from Layer.Layer import Layer
-from utils import allreduce, alltoall, compute
+from utils import allreduce, alltoall, compute, send, receive
 from chakra.schema.protobuf.et_def_pb2 import (
     Node as ChakraNode,
 )
+from typing import List, Optional, Dict, Set
+import random
 
 
 class TransformerMoeLayer(Layer):
@@ -43,6 +45,8 @@ class TransformerMoeLayer(Layer):
         num_shared_experts: int = 0,        # Number of shared experts (always active)
         moe_intermediate_size: int = None,  # Expert FFN hidden dim (None = 4*H)
         capacity_factor: float = 1.25,
+        # EP communication type
+        ep_comm_type: str = "alltoall",     # "alltoall" or "p2p"
         # Attention parameters
         num_kv_heads: int = None,           # For GQA (None = MHA, same as num_heads)
         num_attention_heads: int = None,    # Number of query heads
@@ -69,6 +73,9 @@ class TransformerMoeLayer(Layer):
         # Default moe_intermediate_size to 4*hidden_size (standard FFN ratio)
         self.moe_intermediate_size = moe_intermediate_size if moe_intermediate_size is not None else 4 * hidden_size
         self.capacity_factor = capacity_factor
+        
+        # EP communication type: "alltoall" (collective) or "p2p" (point-to-point)
+        self.ep_comm_type = ep_comm_type
         
         # Attention parameters for GQA
         # Default num_attention_heads to hidden_size // 128 (common head_dim)
@@ -148,17 +155,164 @@ class TransformerMoeLayer(Layer):
         
         return int(self.scale * num_active_experts * flops_per_expert)
     
-    def fwd(self, name="node_fwd", pg_name=None, num_batches=1) -> list[ChakraNode]:
+    def _compute_ep_routing(self, ep_group: List[int], layer_seed: int) -> Dict[int, Set[int]]:
+        """Pre-compute random routing for EP P2P communication.
+        
+        Models actual expert selection:
+        1. Each GPU's tokens randomly select top-k experts from all experts
+        2. Map selected experts to their hosting GPUs
+        3. Deduplicate (multiple experts can be on same GPU)
+        4. Filter out local GPU (no network transfer needed)
+        
+        Args:
+            ep_group: List of GPU IDs in the EP group
+            layer_seed: Seed for reproducible random routing per layer
+            
+        Returns:
+            Dict mapping each GPU to its set of send destinations (remote GPUs only)
+        """
+        rng = random.Random(layer_seed)
+        routing = {}
+        
+        # Compute expert-to-GPU mapping
+        # Experts are distributed across GPUs in the EP group
+        sorted_ep_group = sorted(ep_group)
+        experts_per_gpu = self.num_experts // len(ep_group)
+        
+        def expert_to_gpu(expert_id: int) -> int:
+            """Map expert ID to the GPU that hosts it."""
+            gpu_index = expert_id // experts_per_gpu
+            return sorted_ep_group[gpu_index]
+        
+        for gpu in ep_group:
+            # Randomly select top-k experts from ALL experts
+            selected_experts = rng.sample(range(self.num_experts), self.num_experts_per_tok)
+            
+            # Map experts to GPUs and filter out local GPU
+            destination_gpus = set()
+            for expert_id in selected_experts:
+                target_gpu = expert_to_gpu(expert_id)
+                if target_gpu != gpu:  # Only remote destinations
+                    destination_gpus.add(target_gpu)
+            
+            routing[gpu] = destination_gpus
+        
+        return routing
+    
+    def _compute_recv_sources(self, routing: Dict[int, Set[int]], npu_id: int) -> Set[int]:
+        """Compute which GPUs will send to this GPU based on the routing.
+        
+        Args:
+            routing: The routing map from _compute_ep_routing
+            npu_id: This GPU's ID
+            
+        Returns:
+            Set of GPU IDs that will send to this GPU
+        """
+        sources = set()
+        for src_gpu, destinations in routing.items():
+            if npu_id in destinations:
+                sources.add(src_gpu)
+        return sources
+    
+    def _generate_ep_p2p(self, npu_id: int, ep_group: List[int], ep_comm_size: int, 
+                          send_parents: Optional[List[ChakraNode]], 
+                          recv_parents: Optional[List[ChakraNode]],
+                          name_prefix: str,
+                          routing: Dict[int, Set[int]],
+                          invert: bool = False) -> tuple[List[ChakraNode], List[ChakraNode], List[ChakraNode]]:
+        """Generate P2P sends and receives for EP communication.
+        
+        Uses pre-computed routing to determine which GPUs to send to/receive from.
+        Each GPU sends to top-k randomly selected destinations.
+        
+        Args:
+            npu_id: Current GPU ID
+            ep_group: List of GPU IDs in the EP group
+            ep_comm_size: Total communication size (bytes)
+            send_parents: Parent nodes for send operations
+            recv_parents: Parent nodes for receive operations
+            name_prefix: Prefix for node names
+            routing: Pre-computed routing from _compute_ep_routing
+            invert: If True, invert the routing (for combine phase):
+                    - sends go to GPUs that sent to us in dispatch
+                    - recvs come from GPUs we sent to in dispatch
+            
+        Returns:
+            Tuple of (all_nodes, send_nodes, recv_nodes)
+        """
+        all_nodes = []
+        send_nodes = []
+        recv_nodes = []
+        
+        # Get destinations and sources from routing
+        dispatch_destinations = routing.get(npu_id, set())
+        dispatch_sources = self._compute_recv_sources(routing, npu_id)
+        
+        if invert:
+            # Combine phase: invert the routing
+            # - Send to GPUs that sent to us in dispatch (return their results)
+            # - Receive from GPUs we sent to in dispatch (get our results back)
+            destinations = dispatch_sources
+            sources = dispatch_destinations
+        else:
+            # Dispatch phase: normal routing
+            destinations = dispatch_destinations
+            sources = dispatch_sources
+        
+        # Filter out self-communication (experts on same GPU don't need network transfer)
+        remote_destinations = {dst for dst in destinations if dst != npu_id}
+        remote_sources = {src for src in sources if src != npu_id}
+        
+        # Fixed size per message: each send/recv is tokens for one expert selection
+        # This ensures matching sizes between sender and receiver
+        size_per_message = ep_comm_size // self.num_experts_per_tok
+        
+        # Generate sends to selected destinations only (skip local)
+        for dst in sorted(remote_destinations):
+            snd = send(npu_id, dst, size_per_message, 
+                      name=f"{name_prefix}_send_to_{dst}",
+                      parents=send_parents,
+                      is_ep_comm=True)
+            send_nodes.append(snd)
+            all_nodes.append(snd)
+        
+        # Generate receives from GPUs that send to us (skip local)
+        for src in sorted(remote_sources):
+            rcv = receive(src, npu_id, size_per_message,
+                         name=f"{name_prefix}_recv_from_{src}",
+                         parents=recv_parents,
+                         is_ep_comm=True)
+            recv_nodes.append(rcv)
+            all_nodes.append(rcv)
+        
+        return all_nodes, send_nodes, recv_nodes
+
+    def fwd(self, name="node_fwd", pg_name=None, num_batches=1, 
+            npu_id: int = None, ep_group: List[int] = None, layer: int = 0) -> list[ChakraNode]:
         """Forward pass for MoE Transformer layer.
         
         Flow:
         1. Attention (with GQA) -> TP AllReduce
         2. Router/Gating
-        3. [If EP > 1] EP All-to-All Dispatch
+        3. [If EP > 1] EP All-to-All or P2P Dispatch
         4. Routed Expert FFN
         5. [If shared experts] Shared Expert FFN (parallel, no EP comm)
-        6. [If EP > 1] EP All-to-All Combine
+        6. [If EP > 1] EP All-to-All or P2P Combine
+        
+        Args:
+            name: Name prefix for generated nodes
+            pg_name: Process group name for collective operations
+            num_batches: Number of batches to process
+            npu_id: GPU ID (required for P2P EP communication)
+            ep_group: List of GPU IDs in the EP group (required for P2P EP communication)
+            layer: Layer index within the model (used for unique random routing per layer)
         """
+        # Validate P2P requirements
+        if self.ep_comm_type == "p2p" and self.ep_size > 1:
+            if npu_id is None or ep_group is None:
+                raise ValueError("npu_id and ep_group are required for P2P EP communication")
+        
         # Tensor sizes for memory estimation
         weight_size = int(12 * self.hidden_size * self.hidden_size * self.bytes_per_val * self.scale)
         activation_size = int(num_batches * self.sequence_len * self.hidden_size * self.bytes_per_val * self.scale)
@@ -187,23 +341,45 @@ class TransformerMoeLayer(Layer):
         gating_compute = compute(gating_flops, gating_tensor, parents=gating_parents, name=f"{name}_gating_compute")
         
         # ------------------------------------------------------------------
-        # 4. EP All-to-All DISPATCH (tokens -> experts)
+        # 4. EP DISPATCH (tokens -> experts)
         # ------------------------------------------------------------------
-        ep_a2a_dispatch = None
+        ep_dispatch_nodes = []
+        ep_dispatch_recv_nodes = []  # Track recv nodes separately for dependencies
         if self.ep_size > 1:
             tokens_per_rank = num_batches * self.sequence_len * self.capacity_factor * self.num_experts_per_tok
             ep_comm_size = int(self.scale * self.bytes_per_val * tokens_per_rank * self.hidden_size)
-            ep_a2a_dispatch = alltoall(ep_comm_size, pg_name=pg_name, parents=[gating_compute], name=f"{name}_ep_a2a_dispatch")
+            
+            if self.ep_comm_type == "p2p":
+                # P2P mode: compute routing and generate send/recv nodes
+                # Use layer index in seed for unique random routing per layer
+                # Combine name hash (microbatch) + layer index for full uniqueness
+                layer_seed = (hash(name) ^ (layer * 31337)) & 0xFFFFFFFF
+                routing = self._compute_ep_routing(ep_group, layer_seed)
+                
+                # Dispatch: both sends and recvs depend on gating_compute
+                ep_dispatch_nodes, _, ep_dispatch_recv_nodes = self._generate_ep_p2p(
+                    npu_id, ep_group, ep_comm_size, 
+                    send_parents=[gating_compute], 
+                    recv_parents=[gating_compute],
+                    name_prefix=f"{name}_ep_dispatch", 
+                    routing=routing)
+            else:
+                # AllToAll mode (default)
+                ep_dispatch_last = alltoall(ep_comm_size, pg_name=pg_name, parents=[gating_compute], name=f"{name}_ep_a2a_dispatch")
+                ep_dispatch_nodes = [ep_dispatch_last]
+                ep_dispatch_recv_nodes = [ep_dispatch_last]
         
         # ------------------------------------------------------------------
         # 5. Routed Expert FFN compute
         # Each token activates num_experts_per_tok experts
         # With EP, experts are distributed, so each GPU computes ~(top_k / EP) per token
+        # Depends on ALL dispatch recv nodes (must receive all tokens before computing)
         # ------------------------------------------------------------------
         routed_expert_flops = self._compute_expert_flops(num_batches, self.num_experts_per_tok)
         if self.ep_size > 1:
             routed_expert_flops = routed_expert_flops // self.ep_size
-        routed_expert_parents = [ep_a2a_dispatch] if ep_a2a_dispatch is not None else [gating_compute]
+        # Routed expert depends on ALL dispatch recv nodes
+        routed_expert_parents = ep_dispatch_recv_nodes if ep_dispatch_recv_nodes else [gating_compute]
         routed_expert_compute = compute(routed_expert_flops, tensor_size, parents=routed_expert_parents, name=f"{name}_routed_expert_compute")
         
         # ------------------------------------------------------------------
@@ -221,45 +397,94 @@ class TransformerMoeLayer(Layer):
             shared_expert_compute = compute(shared_expert_flops, tensor_size, parents=[gating_compute], name=f"{name}_shared_expert_compute")
         
         # ------------------------------------------------------------------
-        # 7. EP All-to-All COMBINE (results -> original ranks)
+        # 7. EP COMBINE (results -> original ranks)
         # NOTE: Experts are NOT tensor-parallel, so no TP AllReduce here!
-        # Combine only depends on routed experts - shared experts run in parallel
-        # and their output is added locally AFTER the combine completes.
+        # Combine sends depend on routed_expert_compute
+        # Combine recvs depend on ALL dispatch recv nodes (same as routed_expert)
         # ------------------------------------------------------------------
-        ep_a2a_combine = None
+        ep_combine_nodes = []
+        ep_combine_send_nodes = []
+        ep_combine_recv_nodes = []
         if self.ep_size > 1:
             tokens_per_rank = num_batches * self.sequence_len * self.capacity_factor * self.num_experts_per_tok
             ep_comm_size = int(self.scale * self.bytes_per_val * tokens_per_rank * self.hidden_size)
-            ep_a2a_combine = alltoall(ep_comm_size, pg_name=pg_name, parents=[routed_expert_compute], name=f"{name}_ep_a2a_combine")
+            
+            if self.ep_comm_type == "p2p":
+                # P2P mode: generate individual send/recv nodes
+                # Combine is INVERSE of dispatch:
+                # - Sends go to GPUs that sent to us in dispatch (return their processed tokens)
+                # - Recvs come from GPUs we sent to in dispatch (get our tokens back)
+                # Sends depend on routed_expert_compute (we computed, now send results)
+                # Recvs depend on ALL dispatch recv nodes (can start receiving once dispatch done)
+                ep_combine_nodes, ep_combine_send_nodes, ep_combine_recv_nodes = self._generate_ep_p2p(
+                    npu_id, ep_group, ep_comm_size, 
+                    send_parents=[routed_expert_compute], 
+                    recv_parents=ep_dispatch_recv_nodes if ep_dispatch_recv_nodes else [gating_compute],
+                    name_prefix=f"{name}_ep_combine",
+                    routing=routing,
+                    invert=True)  # Combine uses inverted routing
+            else:
+                # AllToAll mode (default)
+                ep_combine_last = alltoall(ep_comm_size, pg_name=pg_name, parents=[routed_expert_compute], name=f"{name}_ep_a2a_combine")
+                ep_combine_nodes = [ep_combine_last]
+                ep_combine_recv_nodes = [ep_combine_last]
 
         # Assemble node list in dependency order
         nodes = [attention_compute]
         if attention_allreduce is not None:
             nodes.append(attention_allreduce)
         nodes.append(gating_compute)
-        if ep_a2a_dispatch is not None:
-            nodes.append(ep_a2a_dispatch)
+        # Add EP dispatch nodes
+        nodes.extend(ep_dispatch_nodes)
         nodes.append(routed_expert_compute)
         if shared_expert_compute is not None:
             nodes.append(shared_expert_compute)
-        if ep_a2a_combine is not None:
-            nodes.append(ep_a2a_combine)
+        # Add EP combine nodes
+        nodes.extend(ep_combine_nodes)
+        
+        # Track last compute nodes for inter-batch overlap
+        # (next batch can start compute while this batch's combine comm is in progress)
+        last_compute_nodes = [routed_expert_compute]
+        if shared_expert_compute is not None:
+            last_compute_nodes.append(shared_expert_compute)
+        
+        # Add sync node that depends on ALL combine send AND recv nodes
+        # This ensures the next layer (within same batch) depends on all communication completing
+        if self.ep_comm_type == "p2p" and (ep_combine_send_nodes or ep_combine_recv_nodes):
+            sync_parents = ep_combine_send_nodes + ep_combine_recv_nodes
+            # flops=1, tensor_size=1 to ensure non-zero runtime and proper completion
+            sync_node = compute(1, 1, parents=sync_parents, name=f"{name}_ep_combine_sync")
+            nodes.append(sync_node)
 
-        return nodes
+        return nodes, last_compute_nodes
 
 
-    def bckwd(self, name="node_bckwd", pg_name=None, num_batches=1) -> list[ChakraNode]:
+    def bckwd(self, name="node_bckwd", pg_name=None, num_batches=1,
+              npu_id: int = None, ep_group: List[int] = None, layer: int = 0) -> list[ChakraNode]:
         """Backward pass for MoE Transformer layer.
         
         Flow (reverse of forward):
-        1. [If EP > 1] EP A2A grad through combine
+        1. [If EP > 1] EP grad through combine (P2P or A2A)
         2. Routed Expert FFN backward
         3. [If shared experts] Shared Expert FFN backward
-        4. [If EP > 1] EP A2A grad through dispatch
+        4. [If EP > 1] EP grad through dispatch (P2P or A2A)
         5. Router/Gating backward
         6. TP AllReduce for attention gradient
         7. Attention backward
+        
+        Args:
+            name: Name prefix for generated nodes
+            pg_name: Process group name for collective operations
+            num_batches: Number of batches to process
+            npu_id: GPU ID (required for P2P EP communication)
+            ep_group: List of GPU IDs in the EP group (required for P2P EP communication)
+            layer: Layer index within the model (used for unique random routing per layer)
         """
+        # Validate P2P requirements
+        if self.ep_comm_type == "p2p" and self.ep_size > 1:
+            if npu_id is None or ep_group is None:
+                raise ValueError("npu_id and ep_group are required for P2P EP communication")
+        
         # Tensor sizes
         weight_size = int(12 * self.hidden_size * self.hidden_size * self.bytes_per_val * self.scale)
         activation_size = int(num_batches * self.sequence_len * self.hidden_size * self.bytes_per_val * self.scale)
@@ -268,25 +493,59 @@ class TransformerMoeLayer(Layer):
         tokens_per_rank = num_batches * self.sequence_len * self.capacity_factor * self.num_experts_per_tok
         ep_comm_size = int(self.scale * self.bytes_per_val * tokens_per_rank * self.hidden_size)
 
+        # Pre-compute routing for backward (use same seed pattern as forward)
+        # Use layer index in seed for unique random routing per layer
+        routing = None
+        if self.ep_comm_type == "p2p" and self.ep_size > 1:
+            layer_seed = (hash(name) ^ (layer * 31337)) & 0xFFFFFFFF
+            routing = self._compute_ep_routing(ep_group, layer_seed)
+        
         # ------------------------------------------------------------------
-        # 1. EP All-to-All backward through combine (grad flows back to experts)
+        # 0. Create backward start sync node for P2P EP
+        # This node has no parents initially - orchestrator will add dependencies.
+        # All EP P2P nodes will depend on this, ensuring proper scheduling.
         # ------------------------------------------------------------------
-        ep_a2a_grad_combine = None
+        backward_start_node = None
+        if self.ep_comm_type == "p2p" and self.ep_size > 1:
+            # flops=1, tensor_size=1 to ensure non-zero runtime and proper completion
+            backward_start_node = compute(1, 1, parents=None, name=f"{name}_backward_start")
+        
+        # ------------------------------------------------------------------
+        # 1. EP backward through combine (grad flows back to experts)
+        # Gradient flow is reverse of forward combine, so same pattern as forward dispatch
+        # P2P nodes depend on backward_start_node (orchestrator sets dependencies there)
+        # ------------------------------------------------------------------
+        ep_grad_combine_nodes = []
+        ep_grad_combine_recv_nodes = []
         if self.ep_size > 1:
-            ep_a2a_grad_combine = alltoall(ep_comm_size, pg_name=pg_name, name=f"{name}_ep_a2a_grad_combine")
+            if self.ep_comm_type == "p2p":
+                ep_grad_combine_nodes, _, ep_grad_combine_recv_nodes = self._generate_ep_p2p(
+                    npu_id, ep_group, ep_comm_size, 
+                    send_parents=[backward_start_node],
+                    recv_parents=[backward_start_node],
+                    name_prefix=f"{name}_ep_grad_combine",
+                    routing=routing,
+                    invert=False)  # Same pattern as forward dispatch
+            else:
+                ep_grad_combine_last = alltoall(ep_comm_size, pg_name=pg_name, name=f"{name}_ep_a2a_grad_combine")
+                ep_grad_combine_nodes = [ep_grad_combine_last]
+                ep_grad_combine_recv_nodes = [ep_grad_combine_last]
 
         # ------------------------------------------------------------------
         # 2. Routed Expert FFN backward (2x forward FLOPs for gradient computation)
         # With EP, experts are distributed, so each GPU computes ~(top_k / EP) per token
+        # Depends on ALL grad_combine recv nodes
         # ------------------------------------------------------------------
         routed_expert_flops = self._compute_expert_flops(num_batches, self.num_experts_per_tok)
         if self.ep_size > 1:
             routed_expert_flops = routed_expert_flops // self.ep_size
-        routed_grad_parents = [ep_a2a_grad_combine] if ep_a2a_grad_combine is not None else None
+        # Fall back to backward_start_node if no recv nodes (routing sent nothing to this GPU)
+        routed_grad_parents = ep_grad_combine_recv_nodes if ep_grad_combine_recv_nodes else ([backward_start_node] if backward_start_node else None)
         routed_expert_compute = compute(2 * routed_expert_flops, tensor_size, parents=routed_grad_parents, name=f"{name}_routed_expert_compute")
 
         # ------------------------------------------------------------------
         # 3. Shared Expert FFN backward (2x forward FLOPs)
+        # Depends on ALL grad_combine recv nodes (same as routed)
         # ------------------------------------------------------------------
         shared_expert_compute = None
         if self.num_shared_experts > 0:
@@ -295,26 +554,42 @@ class TransformerMoeLayer(Layer):
                 shared_expert_flops = shared_expert_flops // self.tp_size
                 
             # Shared experts backward runs in parallel with routed backward
-            shared_grad_parents = [ep_a2a_grad_combine] if ep_a2a_grad_combine is not None else None
+            # Fall back to backward_start_node if no recv nodes
+            shared_grad_parents = ep_grad_combine_recv_nodes if ep_grad_combine_recv_nodes else ([backward_start_node] if backward_start_node else None)
             shared_expert_compute = compute(2 * shared_expert_flops, tensor_size, parents=shared_grad_parents, name=f"{name}_shared_expert_compute")
 
         # ------------------------------------------------------------------
-        # 4. EP All-to-All backward through dispatch (grad flows back to original ranks)
-        # Only depends on routed experts - shared expert grads are computed locally
-        # and combined with routed grads AFTER the dispatch completes.
+        # 4. EP backward through dispatch (grad flows back to original ranks)
+        # Gradient flow is reverse of forward dispatch, so same pattern as forward combine
+        # Sends depend on routed_expert_compute
+        # Recvs depend on ALL grad_combine recv nodes
         # ------------------------------------------------------------------
-        ep_a2a_grad_dispatch = None
+        ep_grad_dispatch_nodes = []
+        ep_grad_dispatch_recv_nodes = []
         if self.ep_size > 1:
-            ep_a2a_grad_dispatch = alltoall(ep_comm_size, pg_name=pg_name, parents=[routed_expert_compute], name=f"{name}_ep_a2a_grad_dispatch")
+            if self.ep_comm_type == "p2p":
+                # Fall back to backward_start_node if no recv nodes
+                dispatch_recv_parents = ep_grad_combine_recv_nodes if ep_grad_combine_recv_nodes else ([backward_start_node] if backward_start_node else None)
+                ep_grad_dispatch_nodes, _, ep_grad_dispatch_recv_nodes = self._generate_ep_p2p(
+                    npu_id, ep_group, ep_comm_size, 
+                    send_parents=[routed_expert_compute],
+                    recv_parents=dispatch_recv_parents,
+                    name_prefix=f"{name}_ep_grad_dispatch",
+                    routing=routing,
+                    invert=True)  # Same pattern as forward combine (inverted from dispatch)
+            else:
+                ep_grad_dispatch_last = alltoall(ep_comm_size, pg_name=pg_name, parents=[routed_expert_compute], name=f"{name}_ep_a2a_grad_dispatch")
+                ep_grad_dispatch_nodes = [ep_grad_dispatch_last]
+                ep_grad_dispatch_recv_nodes = [ep_grad_dispatch_last]
 
         # ------------------------------------------------------------------
         # 5. Router/Gating backward (2x forward FLOPs)
         # Gating grad must wait for both routed and shared expert gradients.
         # ------------------------------------------------------------------
         gating_flops = self._compute_router_flops(num_batches)
-        if ep_a2a_grad_dispatch is not None:
-            # EP case: wait for dispatch (routed grads) and shared experts if present
-            gating_grad_parents = [ep_a2a_grad_dispatch]
+        if ep_grad_dispatch_recv_nodes:
+            # EP case: wait for ALL dispatch recv nodes and shared experts if present
+            gating_grad_parents = list(ep_grad_dispatch_recv_nodes)
             if shared_expert_compute is not None:
                 gating_grad_parents.append(shared_expert_compute)
         elif shared_expert_compute is not None:
@@ -342,16 +617,23 @@ class TransformerMoeLayer(Layer):
 
         # Assemble node list in dependency order
         nodes = []
-        if ep_a2a_grad_combine is not None:
-            nodes.append(ep_a2a_grad_combine)
+        # Add backward start sync node first (for P2P EP)
+        # This is the node the orchestrator adds dependencies to
+        if backward_start_node is not None:
+            nodes.append(backward_start_node)
+        # Add EP grad combine nodes
+        nodes.extend(ep_grad_combine_nodes)
         nodes.append(routed_expert_compute)
         if shared_expert_compute is not None:
             nodes.append(shared_expert_compute)
-        if ep_a2a_grad_dispatch is not None:
-            nodes.append(ep_a2a_grad_dispatch)
+        # Add EP grad dispatch nodes
+        nodes.extend(ep_grad_dispatch_nodes)
         nodes.append(gating_grad_compute)
         if attention_allreduce is not None:
             nodes.append(attention_allreduce)
         nodes.append(attention_compute)
 
-        return nodes
+        # For backward, last compute is attention_compute (end of backward pass)
+        last_compute_nodes = [attention_compute]
+
+        return nodes, last_compute_nodes

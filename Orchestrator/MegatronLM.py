@@ -30,9 +30,48 @@ class MegatronLM(Orchestrator):
         self.dp_size = config["parallelism"]["dp_size"]
         self.pp_size = config["parallelism"]["pp_size"]
         self.tp_size = config["parallelism"]["tp_size"]
+        self.ep_size = config["parallelism"].get("ep_size", 1)
         self.num_npus = self.dp_size * self.pp_size * self.tp_size
         self.num_microbatches = config["model"]["num_microbatches"]
         self.scale = config["model"]["scale"]
+        
+        # Compute EP groups based on topology
+        # EP groups span TP dimension and potentially DP dimension
+        # For EP=16 with TP=4, DP=4, each EP group contains all GPUs in a PP stage
+        self.ep_groups = self._compute_ep_groups()
+
+    def _compute_ep_groups(self):
+        """Compute EP group membership for each GPU.
+        
+        EP groups span TP and potentially DP dimensions within the same PP stage.
+        For EP=16 with TP=4, DP=4, PP=1: EP group = all 16 GPUs
+        For EP=4 with TP=4, DP=4, PP=1: 4 EP groups of 4 GPUs each (same as TP groups)
+        
+        Returns:
+            dict mapping npu_id -> list of npu_ids in the same EP group
+        """
+        ep_groups = {}
+        
+        if self.ep_size <= 1:
+            return ep_groups
+        
+        # For each PP stage, form EP groups
+        for pp_stage in range(self.pp_size):
+            # All GPUs in this PP stage
+            gpus_in_stage = []
+            for dp_group in range(self.dp_size):
+                for tp_shard in range(self.tp_size):
+                    npu_id = dp_group * (self.pp_size * self.tp_size) + (pp_stage * self.tp_size) + tp_shard
+                    gpus_in_stage.append(npu_id)
+            
+            # Form EP groups from GPUs in this stage
+            # Simple approach: contiguous groups of ep_size GPUs
+            for i in range(0, len(gpus_in_stage), self.ep_size):
+                ep_group = gpus_in_stage[i:i + self.ep_size]
+                for npu_id in ep_group:
+                    ep_groups[npu_id] = ep_group
+        
+        return ep_groups
 
     def generate_comm_groups(self):
         comm_groups = defaultdict(list)
@@ -95,6 +134,7 @@ class MegatronLM(Orchestrator):
                     bwd_first_ep_nodes = {}  # Track first EP collective in backward (for MoE)
                     bwd_last_nonpp_comm_nodes = {}  # Track last non-PP comm in backward (TP or EP)
                     fwd_last_comp_per_microbatch = {}
+                    fwd_full_completion_per_microbatch = {}  # Track full forward completion (PP SEND or sync)
                     bwd_last_comp_per_microbatch = {}
                     
                     # Check if model is MoE (has EP dimension)
@@ -110,39 +150,58 @@ class MegatronLM(Orchestrator):
                     # -------------
                     prev_rcv = None
                     prev_comp = None
+                    prev_inter_batch_compute = None  # Track compute nodes for inter-batch overlap
                     for b in range(self.num_microbatches):
                         rcv_node = None
 
                         if pp_stage != 0 and self.pp_size > 1:
-                            # Prefetch RECV: in prefill, wait for previous FWD's last TP.
+                            # Prefetch RECV: in prefill, wait for previous FWD's FULL completion (sync node).
+                            # This ensures all EP combine communication is done before receiving next microbatch.
                             # In steady state, anchor to BWD[b - offset - 1].
                             rcv_parents = [p for p in [prev_rcv] if p is not None]
                             if b > 0:
                                 if b <= offset:
-                                    prev_fwd_last = fwd_last_comp_per_microbatch.get(b - 1)
-                                    if prev_fwd_last is not None:
-                                        rcv_parents.append(prev_fwd_last)
+                                    # Use full completion (sync node), not just compute nodes
+                                    prev_fwd_sync = fwd_full_completion_per_microbatch.get(b - 1)
+                                    if prev_fwd_sync is not None:
+                                        rcv_parents.append(prev_fwd_sync)
                             rcv_node = receive(npu_id - self.tp_size, npu_id, pp_comm_size, parents=rcv_parents if rcv_parents else None, name=f"COMM_RECV_NODE_FWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
                             nodes[npu_id].append(rcv_node)
                             prev_rcv = rcv_node
                             fwd_rcv_nodes[b] = rcv_node
                         
+                        prev_last_compute = None  # Track last compute nodes for inter-batch overlap
                         for layer in range(layers_per_pipeline_stage):
                             current_layer = pp_stage * layers_per_pipeline_stage + layer
-                            cmp_nodes = self.model.fwd(name=f"COMP_NODE_FWD_b{b}", npu_id=npu_id, layer=current_layer, num_batches=B/self.num_microbatches, pg_name=f"tp_{tp_group}")
+                            ep_group = self.ep_groups.get(npu_id)
+                            cmp_nodes, last_compute_nodes = self.model.fwd(name=f"COMP_NODE_FWD_b{b}", npu_id=npu_id, layer=current_layer, num_batches=B/self.num_microbatches, pg_name=f"tp_{tp_group}", ep_group=ep_group)
                             if layer == 0:
-                                add_dependencies(cmp_nodes[0], [rcv_node, prev_comp])
+                                # First layer of batch: depend on prev batch's compute nodes
+                                # (allows overlapping prev batch's combine comm with this batch's attention)
+                                inter_batch_deps = prev_inter_batch_compute if prev_inter_batch_compute else []
+                                add_dependencies(cmp_nodes[0], [rcv_node] + inter_batch_deps)
                                 fwd_first_comp_nodes[b] = cmp_nodes[0]
                                 # Track first TP AllReduce (cmp_nodes[1] if TP > 1)
                                 if self.tp_size > 1:
                                     fwd_first_tp_nodes[b] = cmp_nodes[1]
                             else:
+                                # Subsequent layers: depend on prev layer's sync node (all recvs complete)
                                 add_dependencies(cmp_nodes[0], [prev_comp])
                             for node in cmp_nodes:
                                 nodes[npu_id].append(node)
+                            # For intra-batch (next layer), use sync node (cmp_nodes[-1])
                             prev_comp = cmp_nodes[-1]
+                            # Track last compute for inter-batch overlap
+                            prev_last_compute = last_compute_nodes
                         
-                        fwd_last_comp_per_microbatch[b] = prev_comp
+                        # For inter-batch: next batch depends on compute nodes (allows comm overlap)
+                        fwd_last_comp_per_microbatch[b] = prev_last_compute
+                        # Update inter-batch compute dependency for next batch
+                        prev_inter_batch_compute = prev_last_compute
+                        
+                        # Track full forward completion as the sync node (prev_comp)
+                        # Both SEND_FWD and RECV_BCKWD will depend on this same sync node
+                        fwd_full_completion_per_microbatch[b] = prev_comp
                         
                         if pp_stage != self.pp_size - 1 and self.pp_size > 1:
                             snd_node = send(npu_id, npu_id + self.tp_size, pp_comm_size, parents=[prev_comp], name=f"COMM_SEND_NODE_FWD_b{b}_dp{dp_group}pp{pp_stage}tp{tp_shard}")
@@ -166,9 +225,20 @@ class MegatronLM(Orchestrator):
                         
                         for layer in range(layers_per_pipeline_stage):
                             current_layer = pp_stage * layers_per_pipeline_stage + layer
-                            bck_cmp_nodes = self.model.bckwd(name=f"COMP_NODE_BCKWD_b{b}", npu_id=npu_id, layer=current_layer, num_batches=B/self.num_microbatches, pg_name=f"tp_{tp_group}")
+                            ep_group = self.ep_groups.get(npu_id)
+                            bck_cmp_nodes, bck_last_compute_nodes = self.model.bckwd(name=f"COMP_NODE_BCKWD_b{b}", npu_id=npu_id, layer=current_layer, num_batches=B/self.num_microbatches, pg_name=f"tp_{tp_group}", ep_group=ep_group)
                             if layer == 0:
-                                add_dependencies(bck_cmp_nodes[0], [bck_rcv_node, fwd_last_comp_per_microbatch[b], prev_bck_comp])
+                                # First layer of backward: depend on:
+                                # 1. bck_rcv_node (RECV_BCKWD)
+                                # 2. fwd_snd_node (SEND_FWD of corresponding forward) - both SEND and RECV depend on sync
+                                # 3. fwd_compute_deps (for inter-batch overlap)
+                                # 4. prev_bck_comp (previous backward)
+                                fwd_compute_deps = fwd_last_comp_per_microbatch[b] if fwd_last_comp_per_microbatch[b] else []
+                                target_fwd = b + offset - 1
+                                fwd_snd_dep = fwd_snd_nodes.get(target_fwd) if target_fwd < self.num_microbatches else None
+                                bck_deps = [bck_rcv_node, fwd_snd_dep] + fwd_compute_deps + [prev_bck_comp]
+                                bck_deps = [d for d in bck_deps if d is not None]  # Filter None values
+                                add_dependencies(bck_cmp_nodes[0], bck_deps)
                                 # Track first TP AllReduce (bck_cmp_nodes[1] if TP > 1)
                                 if self.tp_size > 1:
                                     bwd_first_tp_nodes[b] = bck_cmp_nodes[1]
@@ -207,11 +277,14 @@ class MegatronLM(Orchestrator):
 
                     # 2. Backward Receive Dependencies
                     for b, rcv_node in bwd_rcv_nodes.items():
-                        # Recv Bwd[b] depends on Fwd[b + offset - 1]
+                        # Recv Bwd[b] depends on Fwd[b + offset - 1]'s FULL completion
+                        # (PP SEND or sync node, not just compute - backward needs forward to finish)
                         target_fwd = b + offset - 1
                         if target_fwd < self.num_microbatches:
-                            # Steady state: anchor to forward completion
-                            add_dependencies(rcv_node, [fwd_last_comp_per_microbatch.get(target_fwd)])
+                            # Steady state: anchor to full forward completion (PP SEND or sync)
+                            fwd_completion = fwd_full_completion_per_microbatch.get(target_fwd)
+                            if fwd_completion:
+                                add_dependencies(rcv_node, [fwd_completion])
                         else:
                             # Tail phase: anchor to previous backward completion
                             # RECV Bwd[b] should wait for Bwd[b-1] to complete
