@@ -18,8 +18,8 @@ from utils import allreduce, alltoall, compute, send, receive
 from chakra.schema.protobuf.et_def_pb2 import (
     Node as ChakraNode,
 )
-from typing import List, Optional, Dict, Set
-import random
+from typing import List, Optional, Dict
+import numpy as np
 
 
 class TransformerMoeLayer(Layer):
@@ -155,85 +155,67 @@ class TransformerMoeLayer(Layer):
         
         return int(self.scale * num_active_experts * flops_per_expert)
     
-    def _compute_ep_routing(self, ep_group: List[int], layer_seed: int) -> Dict[int, Set[int]]:
-        """Pre-compute random routing for EP P2P communication.
+    def _compute_ep_routing(self, ep_group: List[int], ep_comm_size: int, layer_seed: int) -> Dict[int, Dict[int, int]]:
+        """Pre-compute random routing for EP P2P communication using Dirichlet distribution.
         
-        Models actual expert selection:
-        1. Each GPU's tokens randomly select top-k experts from all experts
-        2. Map selected experts to their hosting GPUs
-        3. Deduplicate (multiple experts can be on same GPU)
-        4. Filter out local GPU (no network transfer needed)
+        Models actual expert selection with random token distribution:
+        1. Each GPU's tokens are randomly distributed across ALL experts in the EP group
+        2. Use Dirichlet distribution for realistic random proportions
+        3. Local GPU portion doesn't require network transfer (but we track it for consistency)
         
         Args:
             ep_group: List of GPU IDs in the EP group
+            ep_comm_size: Total communication size (bytes) - the total data each GPU dispatches
             layer_seed: Seed for reproducible random routing per layer
             
         Returns:
-            Dict mapping each GPU to its set of send destinations (remote GPUs only)
+            Dict[src_gpu][dst_gpu] -> bytes to send from src to dst (includes local for bookkeeping)
         """
-        rng = random.Random(layer_seed)
+        rng = np.random.default_rng(layer_seed)
         routing = {}
         
-        # Compute expert-to-GPU mapping
-        # Experts are distributed across GPUs in the EP group
         sorted_ep_group = sorted(ep_group)
-        experts_per_gpu = self.num_experts // len(ep_group)
+        num_gpus = len(ep_group)
         
-        def expert_to_gpu(expert_id: int) -> int:
-            """Map expert ID to the GPU that hosts it."""
-            gpu_index = expert_id // experts_per_gpu
-            return sorted_ep_group[gpu_index]
-        
-        for gpu in ep_group:
-            # Randomly select top-k experts from ALL experts
-            selected_experts = rng.sample(range(self.num_experts), self.num_experts_per_tok)
+        for src_gpu in ep_group:
+            # Dirichlet with alpha=2 gives moderate variance around uniform proportions
+            # (higher alpha = lower variance, alpha=1 is maximum variance)
+            proportions = rng.dirichlet([2.0] * num_gpus)
             
-            # Map experts to GPUs and filter out local GPU
-            destination_gpus = set()
-            for expert_id in selected_experts:
-                target_gpu = expert_to_gpu(expert_id)
-                if target_gpu != gpu:  # Only remote destinations
-                    destination_gpus.add(target_gpu)
+            # Convert proportions to byte sizes (total = ep_comm_size)
+            sizes = [int(ep_comm_size * p) for p in proportions]
             
-            routing[gpu] = destination_gpus
+            # Handle rounding: add remainder to first bucket to ensure exact total
+            remainder = ep_comm_size - sum(sizes)
+            if remainder > 0 and sizes:
+                sizes[0] += remainder
+            
+            routing[src_gpu] = {
+                dst_gpu: sizes[i]
+                for i, dst_gpu in enumerate(sorted_ep_group)
+            }
         
         return routing
     
-    def _compute_recv_sources(self, routing: Dict[int, Set[int]], npu_id: int) -> Set[int]:
-        """Compute which GPUs will send to this GPU based on the routing.
-        
-        Args:
-            routing: The routing map from _compute_ep_routing
-            npu_id: This GPU's ID
-            
-        Returns:
-            Set of GPU IDs that will send to this GPU
-        """
-        sources = set()
-        for src_gpu, destinations in routing.items():
-            if npu_id in destinations:
-                sources.add(src_gpu)
-        return sources
-    
-    def _generate_ep_p2p(self, npu_id: int, ep_group: List[int], ep_comm_size: int, 
+    def _generate_ep_p2p(self, npu_id: int, ep_group: List[int], 
                           send_parents: Optional[List[ChakraNode]], 
                           recv_parents: Optional[List[ChakraNode]],
                           name_prefix: str,
-                          routing: Dict[int, Set[int]],
+                          routing: Dict[int, Dict[int, int]],
                           invert: bool = False) -> tuple[List[ChakraNode], List[ChakraNode], List[ChakraNode]]:
         """Generate P2P sends and receives for EP communication.
         
-        Uses pre-computed routing to determine which GPUs to send to/receive from.
-        Each GPU sends to top-k randomly selected destinations.
+        Uses pre-computed routing with variable sizes per destination based on
+        Dirichlet distribution of token assignments.
         
         Args:
             npu_id: Current GPU ID
             ep_group: List of GPU IDs in the EP group
-            ep_comm_size: Total communication size (bytes)
             send_parents: Parent nodes for send operations
             recv_parents: Parent nodes for receive operations
             name_prefix: Prefix for node names
             routing: Pre-computed routing from _compute_ep_routing
+                     routing[src][dst] = bytes from src to dst
             invert: If True, invert the routing (for combine phase):
                     - sends go to GPUs that sent to us in dispatch
                     - recvs come from GPUs we sent to in dispatch
@@ -245,46 +227,60 @@ class TransformerMoeLayer(Layer):
         send_nodes = []
         recv_nodes = []
         
-        # Get destinations and sources from routing
-        dispatch_destinations = routing.get(npu_id, set())
-        dispatch_sources = self._compute_recv_sources(routing, npu_id)
-        
         if invert:
             # Combine phase: invert the routing
-            # - Send to GPUs that sent to us in dispatch (return their results)
-            # - Receive from GPUs we sent to in dispatch (get our results back)
-            destinations = dispatch_sources
-            sources = dispatch_destinations
+            # - Send to dst: return the processed tokens that dst originally sent to us
+            #   Size = routing[dst][npu_id] (what dst sent to us in dispatch)
+            # - Recv from src: get back the tokens we originally sent to src
+            #   Size = routing[npu_id][src] (what we sent to src in dispatch)
+            for dst_gpu in sorted(ep_group):
+                if dst_gpu != npu_id:
+                    size = routing.get(dst_gpu, {}).get(npu_id, 0)
+                    if size > 0:
+                        snd = send(npu_id, dst_gpu, size, 
+                                  name=f"{name_prefix}_send_to_{dst_gpu}",
+                                  parents=send_parents,
+                                  is_ep_comm=True)
+                        send_nodes.append(snd)
+                        all_nodes.append(snd)
+            
+            for src_gpu in sorted(ep_group):
+                if src_gpu != npu_id:
+                    size = routing.get(npu_id, {}).get(src_gpu, 0)
+                    if size > 0:
+                        rcv = receive(src_gpu, npu_id, size,
+                                     name=f"{name_prefix}_recv_from_{src_gpu}",
+                                     parents=recv_parents,
+                                     is_ep_comm=True)
+                        recv_nodes.append(rcv)
+                        all_nodes.append(rcv)
         else:
             # Dispatch phase: normal routing
-            destinations = dispatch_destinations
-            sources = dispatch_sources
-        
-        # Filter out self-communication (experts on same GPU don't need network transfer)
-        remote_destinations = {dst for dst in destinations if dst != npu_id}
-        remote_sources = {src for src in sources if src != npu_id}
-        
-        # Fixed size per message: each send/recv is tokens for one expert selection
-        # This ensures matching sizes between sender and receiver
-        size_per_message = ep_comm_size // self.num_experts_per_tok
-        
-        # Generate sends to selected destinations only (skip local)
-        for dst in sorted(remote_destinations):
-            snd = send(npu_id, dst, size_per_message, 
-                      name=f"{name_prefix}_send_to_{dst}",
-                      parents=send_parents,
-                      is_ep_comm=True)
-            send_nodes.append(snd)
-            all_nodes.append(snd)
-        
-        # Generate receives from GPUs that send to us (skip local)
-        for src in sorted(remote_sources):
-            rcv = receive(src, npu_id, size_per_message,
-                         name=f"{name_prefix}_recv_from_{src}",
-                         parents=recv_parents,
-                         is_ep_comm=True)
-            recv_nodes.append(rcv)
-            all_nodes.append(rcv)
+            # - Send to dst: tokens routed to experts on dst
+            #   Size = routing[npu_id][dst]
+            # - Recv from src: tokens that src routed to our experts
+            #   Size = routing[src][npu_id]
+            for dst_gpu in sorted(ep_group):
+                if dst_gpu != npu_id:
+                    size = routing.get(npu_id, {}).get(dst_gpu, 0)
+                    if size > 0:
+                        snd = send(npu_id, dst_gpu, size, 
+                                  name=f"{name_prefix}_send_to_{dst_gpu}",
+                                  parents=send_parents,
+                                  is_ep_comm=True)
+                        send_nodes.append(snd)
+                        all_nodes.append(snd)
+            
+            for src_gpu in sorted(ep_group):
+                if src_gpu != npu_id:
+                    size = routing.get(src_gpu, {}).get(npu_id, 0)
+                    if size > 0:
+                        rcv = receive(src_gpu, npu_id, size,
+                                     name=f"{name_prefix}_recv_from_{src_gpu}",
+                                     parents=recv_parents,
+                                     is_ep_comm=True)
+                        recv_nodes.append(rcv)
+                        all_nodes.append(rcv)
         
         return all_nodes, send_nodes, recv_nodes
 
@@ -354,11 +350,11 @@ class TransformerMoeLayer(Layer):
                 # Use layer index in seed for unique random routing per layer
                 # Combine name hash (microbatch) + layer index for full uniqueness
                 layer_seed = (hash(name) ^ (layer * 31337)) & 0xFFFFFFFF
-                routing = self._compute_ep_routing(ep_group, layer_seed)
+                routing = self._compute_ep_routing(ep_group, ep_comm_size, layer_seed)
                 
                 # Dispatch: both sends and recvs depend on gating_compute
                 ep_dispatch_nodes, _, ep_dispatch_recv_nodes = self._generate_ep_p2p(
-                    npu_id, ep_group, ep_comm_size, 
+                    npu_id, ep_group, 
                     send_parents=[gating_compute], 
                     recv_parents=[gating_compute],
                     name_prefix=f"{name}_ep_dispatch", 
@@ -417,7 +413,7 @@ class TransformerMoeLayer(Layer):
                 # Sends depend on routed_expert_compute (we computed, now send results)
                 # Recvs depend on ALL dispatch recv nodes (can start receiving once dispatch done)
                 ep_combine_nodes, ep_combine_send_nodes, ep_combine_recv_nodes = self._generate_ep_p2p(
-                    npu_id, ep_group, ep_comm_size, 
+                    npu_id, ep_group, 
                     send_parents=[routed_expert_compute], 
                     recv_parents=ep_dispatch_recv_nodes if ep_dispatch_recv_nodes else [gating_compute],
                     name_prefix=f"{name}_ep_combine",
@@ -498,7 +494,7 @@ class TransformerMoeLayer(Layer):
         routing = None
         if self.ep_comm_type == "p2p" and self.ep_size > 1:
             layer_seed = (hash(name) ^ (layer * 31337)) & 0xFFFFFFFF
-            routing = self._compute_ep_routing(ep_group, layer_seed)
+            routing = self._compute_ep_routing(ep_group, ep_comm_size, layer_seed)
         
         # ------------------------------------------------------------------
         # 0. Create backward start sync node for P2P EP
@@ -520,7 +516,7 @@ class TransformerMoeLayer(Layer):
         if self.ep_size > 1:
             if self.ep_comm_type == "p2p":
                 ep_grad_combine_nodes, _, ep_grad_combine_recv_nodes = self._generate_ep_p2p(
-                    npu_id, ep_group, ep_comm_size, 
+                    npu_id, ep_group, 
                     send_parents=[backward_start_node],
                     recv_parents=[backward_start_node],
                     name_prefix=f"{name}_ep_grad_combine",
@@ -571,7 +567,7 @@ class TransformerMoeLayer(Layer):
                 # Fall back to backward_start_node if no recv nodes
                 dispatch_recv_parents = ep_grad_combine_recv_nodes if ep_grad_combine_recv_nodes else ([backward_start_node] if backward_start_node else None)
                 ep_grad_dispatch_nodes, _, ep_grad_dispatch_recv_nodes = self._generate_ep_p2p(
-                    npu_id, ep_group, ep_comm_size, 
+                    npu_id, ep_group, 
                     send_parents=[routed_expert_compute],
                     recv_parents=dispatch_recv_parents,
                     name_prefix=f"{name}_ep_grad_dispatch",
