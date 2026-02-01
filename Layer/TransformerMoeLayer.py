@@ -20,6 +20,7 @@ from chakra.schema.protobuf.et_def_pb2 import (
 )
 from typing import List, Optional, Dict
 import numpy as np
+import json
 
 
 class TransformerMoeLayer(Layer):
@@ -47,6 +48,10 @@ class TransformerMoeLayer(Layer):
         capacity_factor: float = 1.25,
         # EP communication type
         ep_comm_type: str = "alltoall",     # "alltoall" or "p2p"
+        # Token distribution parameters
+        token_distribution: str = "uniform",      # "uniform" or "file"
+        token_distribution_file: str = None,      # Path to traffic_matrix.json
+        token_distribution_alpha: float = 100.0,  # Dirichlet alpha for "uniform" (higher = less variance)
         # Attention parameters
         num_kv_heads: int = None,           # For GQA (None = MHA, same as num_heads)
         num_attention_heads: int = None,    # Number of query heads
@@ -76,6 +81,15 @@ class TransformerMoeLayer(Layer):
         
         # EP communication type: "alltoall" (collective) or "p2p" (point-to-point)
         self.ep_comm_type = ep_comm_type
+        
+        # Token distribution parameters
+        self.token_distribution = token_distribution
+        self.token_distribution_alpha = token_distribution_alpha
+        self.external_matrix = None
+        
+        # Load external distribution file if specified
+        if token_distribution == "file" and token_distribution_file:
+            self._load_distribution_file(token_distribution_file)
         
         # Attention parameters for GQA
         # Default num_attention_heads to hidden_size // 128 (common head_dim)
@@ -155,13 +169,76 @@ class TransformerMoeLayer(Layer):
         
         return int(self.scale * num_active_experts * flops_per_expert)
     
-    def _compute_ep_routing(self, ep_group: List[int], ep_comm_size: int, layer_seed: int) -> Dict[int, Dict[int, int]]:
-        """Pre-compute random routing for EP P2P communication using Dirichlet distribution.
+    def _load_distribution_file(self, filepath: str) -> None:
+        """Load external token distribution matrix from traffic_matrix.json.
         
-        Models actual expert selection with random token distribution:
-        1. Each GPU's tokens are randomly distributed across ALL experts in the EP group
-        2. Use Dirichlet distribution for realistic random proportions
-        3. Local GPU portion doesn't require network transfer (but we track it for consistency)
+        The file format is:
+        {
+            "traffic_matrices": {
+                "all_steps": [[src_rank][dst_expert] = token_count, ...],
+                ...
+            }
+        }
+        
+        Args:
+            filepath: Path to traffic_matrix.json file
+        """
+        try:
+            with open(filepath, 'r') as f:
+                data = json.load(f)
+            
+            # Try different bucket names in order of preference
+            traffic_matrices = data["traffic_matrices"]
+            bucket_names = ["all_iterations", "all_steps", "steps_1_100"]
+            matrix = None
+            used_bucket = None
+            
+            for bucket in bucket_names:
+                if bucket in traffic_matrices:
+                    matrix = np.array(traffic_matrices[bucket], dtype=np.float64)
+                    used_bucket = bucket
+                    break
+            
+            # Fall back to first available bucket if none of the preferred ones exist
+            if matrix is None:
+                first_bucket = next(iter(traffic_matrices.keys()))
+                matrix = np.array(traffic_matrices[first_bucket], dtype=np.float64)
+                used_bucket = first_bucket
+            
+            file_num_ranks = matrix.shape[0]
+            file_num_experts = matrix.shape[1]
+            
+            # Handle size mismatches
+            if file_num_experts != self.num_experts:
+                print(f"Warning: Distribution file has {file_num_experts} experts, "
+                      f"but model has {self.num_experts}. Will tile/truncate.")
+                # Tile or truncate to match num_experts
+                if file_num_experts < self.num_experts:
+                    # Tile columns to match
+                    repeats = (self.num_experts + file_num_experts - 1) // file_num_experts
+                    matrix = np.tile(matrix, (1, repeats))[:, :self.num_experts]
+                else:
+                    # Truncate columns
+                    matrix = matrix[:, :self.num_experts]
+            
+            self.external_matrix = matrix
+            print(f"Loaded distribution from {filepath} (bucket: {used_bucket}): {file_num_ranks} ranks x {file_num_experts} experts")
+            
+        except Exception as e:
+            print(f"Error loading distribution file {filepath}: {e}")
+            print("Falling back to uniform distribution")
+            self.token_distribution = "uniform"
+            self.external_matrix = None
+    
+    def _compute_ep_routing(self, ep_group: List[int], ep_comm_size: int, layer_seed: int) -> Dict[int, Dict[int, int]]:
+        """Pre-compute routing for EP P2P communication.
+        
+        Uses a two-step algorithm:
+        1. Token → Expert: Distribute tokens to experts using distribution (uniform/file)
+        2. Expert → GPU: Coalesce tokens to GPUs based on fixed expert→GPU mapping
+        
+        For "file" mode: shuffles which distribution column maps to which expert per layer.
+        Both modes use multinomial sampling for realistic random variance.
         
         Args:
             ep_group: List of GPU IDs in the EP group
@@ -176,14 +253,47 @@ class TransformerMoeLayer(Layer):
         
         sorted_ep_group = sorted(ep_group)
         num_gpus = len(ep_group)
+        experts_per_gpu = self.num_experts // num_gpus
         
-        for src_gpu in ep_group:
-            # Dirichlet with alpha=2 gives moderate variance around uniform proportions
-            # (higher alpha = lower variance, alpha=1 is maximum variance)
-            proportions = rng.dirichlet([2.0] * num_gpus)
+        # Convert bytes to token count for multinomial sampling
+        total_tokens = max(1, int(ep_comm_size / self.bytes_per_val))
+        
+        # For file mode: create shuffle permutation for distribution columns
+        # This determines which distribution pattern each expert uses this layer
+        dist_permutation = None
+        if self.token_distribution == "file" and self.external_matrix is not None:
+            dist_permutation = rng.permutation(self.num_experts)
+        
+        for src_idx, src_gpu in enumerate(sorted_ep_group):
+            if self.token_distribution == "file" and self.external_matrix is not None:
+                # File mode: use external distribution with shuffle
+                # Get distribution ratios for this source rank
+                # Handle case where external matrix has fewer rows than ep_size
+                matrix_src_idx = src_idx % self.external_matrix.shape[0]
+                original_ratios = self.external_matrix[matrix_src_idx].copy()
+                
+                # Shuffle: expert i uses distribution value from column dist_permutation[i]
+                shuffled_ratios = original_ratios[dist_permutation]
+                
+                # Normalize to probabilities
+                probs = shuffled_ratios / shuffled_ratios.sum()
+            else:
+                # Uniform mode: use Dirichlet with configurable alpha
+                # High alpha = near-uniform, low alpha = high variance
+                probs = rng.dirichlet([self.token_distribution_alpha] * self.num_experts)
             
-            # Convert proportions to byte sizes (total = ep_comm_size)
-            sizes = [int(ep_comm_size * p) for p in proportions]
+            # Random sample tokens to each expert using multinomial
+            expert_tokens = rng.multinomial(total_tokens, probs)
+            
+            # Coalesce experts → GPUs (FIXED mapping: experts 0 to experts_per_gpu-1 → GPU 0, etc.)
+            gpu_tokens = []
+            for dst_gpu_idx in range(num_gpus):
+                start_expert = dst_gpu_idx * experts_per_gpu
+                end_expert = start_expert + experts_per_gpu
+                gpu_tokens.append(int(np.sum(expert_tokens[start_expert:end_expert])))
+            
+            # Convert back to bytes
+            sizes = [tokens * self.bytes_per_val for tokens in gpu_tokens]
             
             # Handle rounding: add remainder to first bucket to ensure exact total
             remainder = ep_comm_size - sum(sizes)

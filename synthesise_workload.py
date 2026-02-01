@@ -98,6 +98,11 @@ def main(argv: list[str] | None = None) -> int:
         capacity_factor = moe_cfg.get("capacity_factor", 1.25)
         ep_comm_type = moe_cfg.get("ep_comm_type", "alltoall")  # "alltoall" or "p2p"
         
+        # Extract token distribution parameters
+        token_distribution = moe_cfg.get("token_distribution", "uniform")  # "uniform" or "file"
+        token_distribution_file = moe_cfg.get("token_distribution_file", None)
+        token_distribution_alpha = moe_cfg.get("token_distribution_alpha", 100.0)
+        
         # Extract attention parameters for GQA
         num_attention_heads = attn_cfg.get("num_attention_heads", None)
         num_kv_heads = attn_cfg.get("num_kv_heads", None)
@@ -118,6 +123,10 @@ def main(argv: list[str] | None = None) -> int:
             moe_intermediate_size=moe_intermediate_size,
             capacity_factor=capacity_factor,
             ep_comm_type=ep_comm_type,
+            # Token distribution parameters
+            token_distribution=token_distribution,
+            token_distribution_file=token_distribution_file,
+            token_distribution_alpha=token_distribution_alpha,
             # Attention parameters
             num_attention_heads=num_attention_heads,
             num_kv_heads=num_kv_heads,
@@ -132,6 +141,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  - num_experts={num_experts}, num_experts_per_tok={num_experts_per_tok}")
         print(f"  - num_shared_experts={num_shared_experts}")
         print(f"  - moe_intermediate_size={moe_intermediate_size or '4*hidden_size (default)'}")
+        if token_distribution == "file":
+            print(f"  - token_distribution=file ({token_distribution_file})")
+        else:
+            print(f"  - token_distribution=uniform (alpha={token_distribution_alpha})")
         if num_kv_heads:
             print(f"  - GQA: num_attention_heads={num_attention_heads}, num_kv_heads={num_kv_heads}")
     else:

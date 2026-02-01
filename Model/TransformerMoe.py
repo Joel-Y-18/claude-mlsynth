@@ -49,6 +49,10 @@ class TransformerMoe(Model):
         capacity_factor: float = 1.25,
         # EP communication type
         ep_comm_type: str = "alltoall",  # "alltoall" or "p2p"
+        # Token distribution parameters
+        token_distribution: str = "uniform",      # "uniform" or "file"
+        token_distribution_file: str = None,      # Path to traffic_matrix.json
+        token_distribution_alpha: float = 100.0,  # Dirichlet alpha for "uniform"
         # Attention parameters
         num_attention_heads: int = None,
         num_kv_heads: int = None,
@@ -74,6 +78,11 @@ class TransformerMoe(Model):
         self.moe_intermediate_size = moe_intermediate_size if moe_intermediate_size is not None else 4 * hidden_size
         self.capacity_factor = capacity_factor
         self.ep_comm_type = ep_comm_type
+        
+        # Token distribution parameters
+        self.token_distribution = token_distribution
+        self.token_distribution_file = token_distribution_file
+        self.token_distribution_alpha = token_distribution_alpha
         
         # Attention parameters
         self.num_attention_heads = num_attention_heads
@@ -108,6 +117,10 @@ class TransformerMoe(Model):
                     moe_intermediate_size=self.moe_intermediate_size,
                     capacity_factor=capacity_factor,
                     ep_comm_type=ep_comm_type,
+                    # Token distribution parameters
+                    token_distribution=token_distribution,
+                    token_distribution_file=token_distribution_file,
+                    token_distribution_alpha=token_distribution_alpha,
                     # Attention parameters
                     num_attention_heads=num_attention_heads,
                     num_kv_heads=num_kv_heads,
