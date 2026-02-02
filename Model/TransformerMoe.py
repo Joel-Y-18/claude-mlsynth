@@ -53,6 +53,9 @@ class TransformerMoe(Model):
         token_distribution: str = "uniform",      # "uniform" or "file"
         token_distribution_file: str = None,      # Path to traffic_matrix.json
         token_distribution_alpha: float = 100.0,  # Dirichlet alpha for "uniform"
+        # EP routing parameters
+        ep_routing: str = "direct",               # "direct" (default) or "multi_hop"
+        ep_routes_file: str = None,               # Path to pre-computed routes JSON
         # Attention parameters
         num_attention_heads: int = None,
         num_kv_heads: int = None,
@@ -83,6 +86,10 @@ class TransformerMoe(Model):
         self.token_distribution = token_distribution
         self.token_distribution_file = token_distribution_file
         self.token_distribution_alpha = token_distribution_alpha
+        
+        # EP routing parameters
+        self.ep_routing = ep_routing
+        self.ep_routes_file = ep_routes_file
         
         # Attention parameters
         self.num_attention_heads = num_attention_heads
@@ -121,6 +128,9 @@ class TransformerMoe(Model):
                     token_distribution=token_distribution,
                     token_distribution_file=token_distribution_file,
                     token_distribution_alpha=token_distribution_alpha,
+                    # EP routing parameters
+                    ep_routing=ep_routing,
+                    ep_routes_file=ep_routes_file,
                     # Attention parameters
                     num_attention_heads=num_attention_heads,
                     num_kv_heads=num_kv_heads,

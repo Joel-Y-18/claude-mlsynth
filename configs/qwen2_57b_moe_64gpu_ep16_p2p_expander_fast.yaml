@@ -1,0 +1,49 @@
+# Qwen2-57B-A14B MoE Configuration (64-GPU) with EP=16 P2P + Expander Routing - FAST
+# Reduced config for faster iteration: 12 layers, 8 microbatches
+# 
+# Attention: TP=4, DP=4 (standard tensor/data parallelism)
+# MoE: EP=16 (all GPUs in PP stage form one EP group, no DP in MoE)
+#
+# Total GPUs = DP * PP * TP = 4 * 4 * 4 = 64
+# EP=16 spans TP*DP within each PP stage
+# Expander: 16 nodes, degree 8 (53% direct, 47% 2-hop)
+
+model:
+  name: "qwen2-moe-ep16-p2p-expander-fast"
+  num_layers: 12            # Reduced from 28 for faster iteration
+  sequence_len: 4096        # Full sequence length
+  vocab_size: 151936
+  hidden_size: 3584         # Qwen2-57B hidden size
+  batch_size: 32            # Reduced from 64 (half)
+  num_microbatches: 8       # Reduced from 16 (half, same microbatch size)
+  bytes_per_val: 2          # bf16
+  scale: 1
+  
+  # MoE architecture (Qwen2-57B-A14B)
+  moe:
+    num_experts: 64               # Total routed experts
+    num_experts_per_tok: 8        # Top-k experts selected per token
+    num_shared_experts: 8         # Always active shared experts
+    moe_intermediate_size: 2560   # Expert FFN hidden dimension
+    capacity_factor: 1.25
+    ep_comm_type: "p2p"           # P2P sends/receives instead of AllToAll
+    # Token distribution from real profiled traces
+    token_distribution: "file"
+    token_distribution_file: "/data/oric/moe/traces/real_inputs/qwen57b_64gpu_20260127_172323/viz/traffic_matrix_per_iteration.json"
+    # EP routing: "direct" (default, backward compatible) or "multi_hop" (expander)
+    ep_routing: "multi_hop"
+    ep_routes_file: "/home/ori.cohen/astra-sim-pytorch/oric/expander_switch_graph/expander_32n_8d/routes_16n_8d_top8.json"
+  
+  # Attention architecture (GQA)
+  attention:
+    num_attention_heads: 28       # Query heads
+    num_kv_heads: 4               # Key/Value heads (GQA)
+
+parallelism:
+  dp_size: 4
+  pp_size: 4
+  tp_size: 4
+  ep: 16                          # EP=16: all 16 GPUs in PP stage share experts
+
+workload:
+  trace_type: "moe"

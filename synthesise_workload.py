@@ -103,6 +103,10 @@ def main(argv: list[str] | None = None) -> int:
         token_distribution_file = moe_cfg.get("token_distribution_file", None)
         token_distribution_alpha = moe_cfg.get("token_distribution_alpha", 100.0)
         
+        # Extract EP routing parameters
+        ep_routing = moe_cfg.get("ep_routing", "direct")  # "direct" or "multi_hop"
+        ep_routes_file = moe_cfg.get("ep_routes_file", None)  # Pre-computed routes for multi-hop
+        
         # Extract attention parameters for GQA
         num_attention_heads = attn_cfg.get("num_attention_heads", None)
         num_kv_heads = attn_cfg.get("num_kv_heads", None)
@@ -127,6 +131,9 @@ def main(argv: list[str] | None = None) -> int:
             token_distribution=token_distribution,
             token_distribution_file=token_distribution_file,
             token_distribution_alpha=token_distribution_alpha,
+            # EP routing parameters
+            ep_routing=ep_routing,
+            ep_routes_file=ep_routes_file,
             # Attention parameters
             num_attention_heads=num_attention_heads,
             num_kv_heads=num_kv_heads,
@@ -145,6 +152,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - token_distribution=file ({token_distribution_file})")
         else:
             print(f"  - token_distribution=uniform (alpha={token_distribution_alpha})")
+        print(f"  - ep_routing={ep_routing}")
+        if ep_routing == "multi_hop":
+            print(f"    routes_file={ep_routes_file}")
         if num_kv_heads:
             print(f"  - GQA: num_attention_heads={num_attention_heads}, num_kv_heads={num_kv_heads}")
     else:
