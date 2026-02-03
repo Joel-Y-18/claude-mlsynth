@@ -132,7 +132,9 @@ class MegatronLM(Orchestrator):
                     fwd_first_comp_nodes = {}
                     bwd_first_tp_nodes = {}
                     bwd_first_ep_nodes = {}  # Track first EP collective in backward (for MoE)
+                    fwd_first_ep_nodes = {}  # Track first EP dispatch in forward (for MoE with TP=1)
                     bwd_last_nonpp_comm_nodes = {}  # Track last non-PP comm in backward (TP or EP)
+                    bwd_last_ep_nodes = {}  # Track ALL EP grad_dispatch nodes from last BWD layer (for MoE with TP=1)
                     fwd_last_comp_per_microbatch = {}
                     fwd_full_completion_per_microbatch = {}  # Track full forward completion (PP SEND or sync)
                     bwd_last_comp_per_microbatch = {}
@@ -184,6 +186,14 @@ class MegatronLM(Orchestrator):
                                 # Track first TP AllReduce (cmp_nodes[1] if TP > 1)
                                 if self.tp_size > 1:
                                     fwd_first_tp_nodes[b] = cmp_nodes[1]
+                                # Track ALL EP dispatch nodes for MoE when TP=1
+                                # When TP=1: [attn_compute, gating_compute, ep_dispatch_send_*, ep_dispatch_recv_*, routed_expert, ...]
+                                # ALL EP dispatch nodes need PP dependency as synchronization point
+                                elif is_moe and self.ep_size > 1 and len(cmp_nodes) > 2:
+                                    # Find all EP dispatch nodes (everything with "ep_dispatch" in name)
+                                    ep_dispatch_nodes = [n for n in cmp_nodes[2:] if "ep_dispatch" in n.name]
+                                    if ep_dispatch_nodes:
+                                        fwd_first_ep_nodes[b] = ep_dispatch_nodes
                             else:
                                 # Subsequent layers: depend on prev layer's sync node (all recvs complete)
                                 add_dependencies(cmp_nodes[0], [prev_comp])
@@ -247,6 +257,13 @@ class MegatronLM(Orchestrator):
                                     bwd_first_ep_nodes[b] = bck_cmp_nodes[0]
                             else:
                                 add_dependencies(bck_cmp_nodes[0], [prev_bck_comp])
+                            
+                            # Track ALL EP grad_dispatch nodes from the LAST backward layer (for MoE)
+                            # These are needed for FWD PP_RECV dependencies to ensure EP is done before PP
+                            if layer == layers_per_pipeline_stage - 1 and is_moe and self.ep_size > 1:
+                                ep_grad_dispatch_nodes = [n for n in bck_cmp_nodes if "ep_grad_dispatch" in n.name]
+                                if ep_grad_dispatch_nodes:
+                                    bwd_last_ep_nodes[b] = ep_grad_dispatch_nodes
                             for node in bck_cmp_nodes:
                                 nodes[npu_id].append(node)
                             prev_bck_comp = bck_cmp_nodes[-1]
@@ -270,10 +287,18 @@ class MegatronLM(Orchestrator):
                     for b, rcv_node in fwd_rcv_nodes.items():
                         if b > offset:
                             target_b = b - offset - 1
-                            # Depend on the last non-PP comm (TP AllReduce or EP A2A)
+                            deps = []
+                            # Depend on last non-PP comm (TP AllReduce or EP A2A) - works for TP>1
                             target_node = bwd_last_nonpp_comm_nodes.get(target_b)
                             if target_node is not None:
-                                add_dependencies(rcv_node, [target_node])
+                                deps.append(target_node)
+                            # Also depend on ALL EP grad_dispatch nodes from last BWD layer (for MoE)
+                            # This ensures EP is done before PP can start for reconfiguration
+                            ep_nodes = bwd_last_ep_nodes.get(target_b)
+                            if ep_nodes:
+                                deps.extend(ep_nodes)
+                            if deps:
+                                add_dependencies(rcv_node, deps)
 
                     # 2. Backward Receive Dependencies
                     for b, rcv_node in bwd_rcv_nodes.items():
@@ -312,6 +337,29 @@ class MegatronLM(Orchestrator):
                         deps = [d for d in deps if d is not None]
                         if deps:
                             add_dependencies(first_tp, deps)
+                    
+                    # 3b. First EP Dispatch Dependencies (MoE with TP=1)
+                    # When TP=1, EP dispatch replaces TP AllReduce as the synchronization point.
+                    # Ensures EP doesn't start while PP from previous microbatches is still in flight.
+                    # ALL EP dispatch nodes (sends AND recvs) need these dependencies.
+                    for b, ep_dispatch_list in fwd_first_ep_nodes.items():
+                        deps = []
+                        if b < offset:
+                            # Prefill: Previous op is Fwd[b-1]
+                            if b > 0:
+                                deps.append(fwd_snd_nodes.get(b-1))
+                        else:
+                            # Steady State: Previous op is Bwd[b-offset]
+                            bwd_idx = b - offset
+                            deps.append(bwd_snd_nodes.get(bwd_idx))
+                            # Also depend on Recv of next Fwd (triggered at same time)
+                            deps.append(fwd_rcv_nodes.get(b+1))
+                        # Filter None values
+                        deps = [d for d in deps if d is not None]
+                        if deps:
+                            # Add dependencies to ALL EP dispatch nodes (sends and recvs)
+                            for ep_node in ep_dispatch_list:
+                                add_dependencies(ep_node, deps)
                     
                     # For Bwd: Bwd[b] comes after Fwd[b+offset-1] in the schedule
                     # First TP of Bwd[b] depends on Fwd[b+offset-1]'s PP Send
